@@ -291,7 +291,10 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
     const filePath = parseMaybeJson(payload.tool_input)?.file_path;
     const root = projectRoot(payload, typeof filePath === "string" ? filePath : undefined);
     const action = normalize(payload, dialect, root);
-    if (action.kind === "none" || !claimOnce(payload, pre ? "pre" : "post")) {
+    // beforeShellExecution shares tool_use_id with preToolUse but is the only Cursor event that
+    // enforces "ask", so it is deduplicated separately.
+    const phase = event === "beforeShellExecution" ? "shell" : pre ? "pre" : "post";
+    if (action.kind === "none" || !claimOnce(payload, phase)) {
       return render(dialect, event, undefined);
     }
     const outcome = await evaluate(action, root, payload);

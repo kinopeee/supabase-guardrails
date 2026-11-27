@@ -5416,7 +5416,8 @@ async function runHook(stdin, opts = {}) {
     const filePath = parseMaybeJson(payload.tool_input)?.file_path;
     const root = projectRoot(payload, typeof filePath === "string" ? filePath : void 0);
     const action = normalize(payload, dialect, root);
-    if (action.kind === "none" || !claimOnce(payload, pre ? "pre" : "post")) {
+    const phase = event === "beforeShellExecution" ? "shell" : pre ? "pre" : "post";
+    if (action.kind === "none" || !claimOnce(payload, phase)) {
       return render(dialect, event, void 0);
     }
     const outcome = await evaluate(action, root, payload);

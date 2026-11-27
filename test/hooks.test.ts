@@ -231,6 +231,20 @@ describe("Cursor shell hooks", () => {
     const out = JSON.parse((await runHook(cursorShell("rm supabase/migrations/20240101000000_init.sql"))).stdout);
     expect(out.permission).toBe("ask");
   });
+
+  it("still asks in beforeShellExecution after preToolUse saw the same tool call (found in the live demo)", async () => {
+    const command = "rm supabase/migrations/20240101000000_init.sql";
+    const pre = payloadFixture("cursor-preToolUse-Shell.json");
+    pre.workspace_roots = [project];
+    pre.tool_input = { command, cwd: project };
+    const shell = payloadFixture("cursor-beforeShellExecution.json");
+    shell.workspace_roots = [project];
+    shell.command = command;
+    expect(pre.tool_use_id).toBe(shell.tool_use_id);
+    // preToolUse cannot enforce "ask", so it allows; beforeShellExecution must then ask.
+    expect(JSON.parse((await runHook(JSON.stringify(pre))).stdout).permission).toBe("allow");
+    expect(JSON.parse((await runHook(JSON.stringify(shell))).stdout).permission).toBe("ask");
+  });
 });
 
 describe("Claude Code hooks", () => {
