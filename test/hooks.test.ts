@@ -87,7 +87,8 @@ describe("Cursor hooks (payloads captured from a real Cursor agent)", () => {
     expect(out.agent_message).toContain("alter table public.messages enable row level security;");
     expect(out.agent_message).toContain("(select auth.uid()) = sender_id");
     expect(out.agent_message).toMatch(/retry/i);
-    expect(out.user_message).toContain("public.messages");
+    // Some Cursor clients forward user_message to the agent, so it must carry the fix as well.
+    expect(out.user_message).toContain("alter table public.messages enable row level security;");
   });
 
   it("allows the fixed migration", async () => {
@@ -210,6 +211,20 @@ describe("Cursor shell hooks", () => {
     expect(out.agent_message).toContain("enable row level security");
     const good = `cat > supabase/migrations/20240107000000_messages.sql <<'EOF'\n${FIXED}EOF`;
     expect(JSON.parse((await runHook(cursorShell(good))).stdout).permission).toBe("allow");
+  });
+
+  it("resolves paths after a leading cd (found in the live Cursor demo)", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(path.dirname(app), { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(project, "apps", "supabase-tmp"));
+    fs.mkdirSync(app);
+    fs.renameSync(path.join(project, "apps", "supabase-tmp"), path.join(app, "supabase"));
+    const cmd = `cd ${app} && cat > supabase/migrations/20240604000000_fix.sql <<'EOF'\nalter table public.todos disable row level security;\nEOF`;
+    const out = JSON.parse((await runHook(cursorShell(cmd))).stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("rls_disabled_in_public");
+    const push = JSON.parse((await runHook(cursorShell(`cd apps/web && supabase db push`))).stdout);
+    expect(push.permission).toBe("allow");
   });
 
   it("asks before deleting a migration file", async () => {

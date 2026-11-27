@@ -5020,7 +5020,9 @@ function formatMarkdownSummary(findings, failOn) {
 }
 function formatAgentMessage(findings, ctx) {
   const list = findings.slice().sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.line - b.line).slice(0, 6);
-  const head = ctx.action === "blocked" ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${list.length} high-severity database safety problem${list.length === 1 ? "" : "s"}. Nothing was ${ctx.what === "command" || ctx.what === "SQL" ? "executed" : "written"}. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.` : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
+  const problems = `${list.length} high-severity database safety problem${list.length === 1 ? "" : "s"}`;
+  const next = ctx.what === "command" || ctx.what === "SQL" ? "Nothing was executed. Follow the fix below: retry only with the corrected version, or stop and tell the user if the fix says the agent should not run this." : `Nothing was written. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.`;
+  const head = ctx.action === "blocked" ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${problems}. ${next}` : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
   const body = list.map((f, i) => {
     const where = f.line > 0 ? ` (line ${f.line})` : "";
     return [
@@ -5118,9 +5120,19 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-async function analyzeCommand(command, cwd, config) {
+function effectiveCwd(command, cwd) {
+  let dir = cwd;
+  for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
+    const target = m[1].replace(/^["']|["']$/g, "");
+    if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
+    dir = path6.resolve(dir, target);
+  }
+  return dir;
+}
+async function analyzeCommand(command, hookCwd, config) {
   const findings = [];
   const cmd = command.replace(/\\\n/g, " ");
+  const cwd = effectiveCwd(cmd, hookCwd);
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+reset\b/.test(cmd) && /--(linked|db-url)\b/.test(cmd)) {
     findings.push(
       commandFinding(
@@ -5356,7 +5368,7 @@ function render(dialect, event, outcome) {
   if (dialect === "cursor") {
     const permission = outcome.decision === "ask" && event === "preToolUse" ? "allow" : outcome.decision;
     return {
-      stdout: JSON.stringify({ permission, user_message: userMessage, agent_message: agentMessage }),
+      stdout: JSON.stringify({ permission, user_message: agentMessage, agent_message: agentMessage }),
       exitCode: 0,
       decision: permission
     };
@@ -5551,7 +5563,8 @@ ${rules}`);
     }
   }
   if (want("claude")) {
-    if (mergeClaudeHooks(path8.join(cwd, ".claude", "settings.json"), launcher)) done.push(".claude/settings.json (agent hooks)");
+    const claudeLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
+    if (mergeClaudeHooks(path8.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {

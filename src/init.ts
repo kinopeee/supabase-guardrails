@@ -121,7 +121,9 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
     }
   }
   if (want("claude")) {
-    if (mergeClaudeHooks(path.join(cwd, ".claude", "settings.json"), launcher)) done.push(".claude/settings.json (agent hooks)");
+    // Claude Code may run hooks from a subdirectory; CLAUDE_PROJECT_DIR is set by Claude Code and by Cursor.
+    const claudeLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
+    if (mergeClaudeHooks(path.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {

@@ -37,7 +37,7 @@
     "test": "vitest run",
     "check:dist": "node scripts/build.mjs --check",
     "measure": "node scripts/measure-real-world.mjs",
-    "demo": "bash examples/demo/replay-demo.sh"
+    "demo": "node examples/demo/replay-demo.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

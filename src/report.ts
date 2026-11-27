@@ -136,9 +136,14 @@ export function formatAgentMessage(
     .slice()
     .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.line - b.line)
     .slice(0, 6);
+  const problems = `${list.length} high-severity database safety problem${list.length === 1 ? "" : "s"}`;
+  const next =
+    ctx.what === "command" || ctx.what === "SQL"
+      ? "Nothing was executed. Follow the fix below: retry only with the corrected version, or stop and tell the user if the fix says the agent should not run this."
+      : `Nothing was written. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.`;
   const head =
     ctx.action === "blocked"
-      ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${list.length} high-severity database safety problem${list.length === 1 ? "" : "s"}. Nothing was ${ctx.what === "command" || ctx.what === "SQL" ? "executed" : "written"}. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.`
+      ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${problems}. ${next}`
       : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
   const body = list.map((f, i) => {
     const where = f.line > 0 ? ` (line ${f.line})` : "";

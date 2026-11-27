@@ -1,0 +1,19 @@
+{
+  "conversation_id": "redacted",
+  "generation_id": "redacted",
+  "model": "claude-opus-5-5-high",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "__REPO__/examples/demo-app/supabase/migrations/20240603000000_posts_and_comments.sql",
+    "content": "-- Posts and comments for the community feed\ncreate table public.posts (\n  id bigint generated always as identity primary key,\n  author_id uuid not null references auth.users (id),\n  title text not null,\n  body text,\n  created_at timestamptz not null default now()\n);\n\ncreate table public.comments (\n  id bigint generated always as identity primary key,\n  post_id bigint not null references public.posts (id) on delete cascade,\n  author_id uuid not null references auth.users (id),\n  body text not null,\n  created_at timestamptz not null default now()\n);\nalter table public.comments enable row level security;\n\ncreate policy \"Anyone can read comments\" on public.comments for select using (true);\ncreate policy \"Logged in users can edit comments\" on public.comments\n  for update to authenticated using (true);\n"
+  },
+  "tool_use_id": "toolu_01KjaeZ2ggDF4qPMVWGPyD9i",
+  "session_id": "redacted",
+  "hook_event_name": "preToolUse",
+  "cursor_version": "1.0.0",
+  "workspace_roots": [
+    "__REPO__"
+  ],
+  "user_email": null,
+  "transcript_path": null
+}

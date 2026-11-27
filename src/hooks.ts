@@ -237,8 +237,10 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
   if (dialect === "cursor") {
     // preToolUse does not enforce "ask"; only beforeShellExecution/beforeMCPExecution do.
     const permission = outcome.decision === "ask" && event === "preToolUse" ? "allow" : outcome.decision;
+    // Some Cursor clients (cloud agents, verified Nov 2026) hand the agent user_message instead of
+    // agent_message, so both carry the full fix; otherwise the agent cannot self-correct.
     return {
-      stdout: JSON.stringify({ permission, user_message: userMessage, agent_message: agentMessage }),
+      stdout: JSON.stringify({ permission, user_message: agentMessage, agent_message: agentMessage }),
       exitCode: 0,
       decision: permission,
     };
