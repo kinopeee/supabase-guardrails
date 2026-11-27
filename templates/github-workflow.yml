@@ -1,0 +1,35 @@
+name: Supabase Guardrails
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    name: Database safety (static, no database needed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # Fails on high-severity findings and annotates the PR diff.
+      - run: npx --yes supabase-guardrails@0 check --format github
+
+  advisors:
+    # Optional but recommended: Supabase's own Security Advisor (splinter) on a throwaway
+    # local database built from your migrations. It sees things a static check cannot.
+    name: Supabase Security Advisor
+    if: hashFiles('supabase/config.toml') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - run: supabase db start
+      - run: supabase db advisors --type security --fail-on error

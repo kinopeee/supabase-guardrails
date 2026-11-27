@@ -1,0 +1,49 @@
+{
+  "name": "supabase-guardrails",
+  "version": "0.1.0",
+  "description": "Database-safety guardrails for Supabase/Postgres apps built with AI coding agents: write-time agent hooks, a DB-less migration checker, and a CI action.",
+  "license": "MIT",
+  "author": "Kinopee",
+  "keywords": [
+    "supabase",
+    "postgres",
+    "rls",
+    "row-level-security",
+    "migrations",
+    "linter",
+    "security",
+    "ai-agents",
+    "cursor",
+    "claude-code",
+    "hooks"
+  ],
+  "bin": {
+    "supabase-guardrails": "dist/cli.cjs"
+  },
+  "main": "dist/cli.cjs",
+  "files": [
+    "dist/cli.cjs",
+    "dist/libpg-query.wasm",
+    "templates/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check:dist": "node scripts/build.mjs --check",
+    "measure": "node scripts/measure-real-world.mjs",
+    "demo": "bash examples/demo/replay-demo.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "esbuild": "^0.28.2",
+    "libpg-query": "18.3.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

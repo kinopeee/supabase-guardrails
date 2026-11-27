@@ -1,0 +1,5 @@
+project_id = "guardrails-good-fixture"
+
+[api]
+enabled = true
+schemas = ["public", "graphql_public"]
