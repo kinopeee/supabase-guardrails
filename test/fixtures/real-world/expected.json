@@ -1,0 +1,23 @@
+{
+  "caching-with-nextjs-13": [
+    { "at": "supabase/migrations/20221028100232_init.sql:1", "ruleId": "rls_disabled_in_public", "severity": "high", "triage": "true positive: articles has no RLS and the Data API is on, so anyone with the anon key can insert, edit and delete articles (splinter 0013 ERROR agrees)" }
+  ],
+  "enterprise-patterns-supachat": [
+    { "at": "supabase/migrations/20230913205645_supachat.sql:5", "ruleId": "rls_disabled_in_public", "severity": "low", "triage": "correctly downgraded: [api] enabled = false" },
+    { "at": "supabase/migrations/20230913205645_supachat.sql:11", "ruleId": "rls_disabled_in_public", "severity": "low", "triage": "correctly downgraded: [api] enabled = false" }
+  ],
+  "realtime-flutter-figma-clone": [
+    { "at": "supabase/migrations/20240808072352_auth.sql:12", "ruleId": "function_search_path_mutable", "severity": "medium", "triage": "true positive: security definer without search_path (splinter 0011 WARN)" },
+    { "at": "supabase/migrations/20240808072352_auth.sql:44", "ruleId": "function_search_path_mutable", "severity": "medium", "triage": "true positive" },
+    { "at": "supabase/migrations/20240808072352_auth.sql:54", "ruleId": "rls_policy_always_true", "severity": "low", "triage": "informational: intentionally public profiles" },
+    { "at": "supabase/migrations/20240808072352_auth.sql:70", "ruleId": "function_search_path_mutable", "severity": "medium", "triage": "true positive" }
+  ],
+  "slack-clone-nextjs-slack-clone": [
+    { "at": "supabase/migrations/20240214102356_init.sql:79", "ruleId": "rls_enabled_no_policy", "severity": "low", "triage": "informational: role_permissions is read only by the security definer authorize() function" }
+  ],
+  "todo-list-nextjs-todo-list": [],
+  "user-management-nextjs-user-management": [
+    { "at": "supabase/migrations/20221017024722_init.sql:17", "ruleId": "rls_policy_always_true", "severity": "low", "triage": "informational: intentionally public profiles" },
+    { "at": "supabase/migrations/20221017024722_init.sql:28", "ruleId": "function_search_path_mutable", "severity": "medium", "triage": "true positive: handle_new_user (Supabase's current docs add set search_path = '')" }
+  ]
+}

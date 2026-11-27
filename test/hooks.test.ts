@@ -190,6 +190,14 @@ describe("Cursor shell hooks", () => {
     expect(JSON.parse((await runHook(cursorShell("supabase db push --dry-run"))).stdout).permission).toBe("allow");
   });
 
+  it("still blocks db push when only the local Data API is disabled", async () => {
+    fs.writeFileSync(path.join(project, "supabase", "config.toml"), "[api]\nenabled = false\n");
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240105000000_bad.sql"), VULNERABLE);
+    expect(JSON.parse((await runHook(cursorShell("supabase db push"))).stdout).permission).toBe("deny");
+    const write = await runHook(cursorWrite("supabase/migrations/20240106000000_more.sql", "create table public.y (id int);"));
+    expect(JSON.parse(write.stdout).permission).toBe("allow");
+  });
+
   it("allows supabase db push when migrations are clean", async () => {
     expect(JSON.parse((await runHook(cursorShell("supabase db push"))).stdout).permission).toBe("allow");
   });

@@ -148,6 +148,7 @@ function splitStatements(sql: string): Array<{ start: number; end: number }> {
 
 export function parseSql(sql: string): ParsedSql {
   const out: ParsedSql = { statements: [], errors: [] };
+  if (skipTrivia(sql, 0, sql.length) >= sql.length) return out;
   const starts = lineStarts(sql);
   try {
     parseChunk(sql, 0, starts, out);

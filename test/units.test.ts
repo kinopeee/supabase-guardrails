@@ -44,6 +44,11 @@ describe("parser", () => {
     expect(parsed.statements.map((s) => s.type)).toEqual(["CreateStmt", "DropStmt"]);
   });
 
+  it("treats empty and comment-only files as having no statements", () => {
+    expect(parseSql("")).toEqual({ statements: [], errors: [] });
+    expect(parseSql("-- seed data goes here\n/* later */\n")).toEqual({ statements: [], errors: [] });
+  });
+
   it("does not split dollar-quoted function bodies", () => {
     const parsed = parseSql("create function f() returns void language plpgsql as $$ begin delete from t; end; $$;\n");
     expect(parsed.statements).toHaveLength(1);
@@ -58,6 +63,16 @@ describe("SQL rules", () => {
   it("flags a public table without RLS only in Supabase projects", () => {
     expect(sql("create table public.t (id int);").map((f) => f.ruleId)).toEqual(["rls_disabled_in_public"]);
     expect(sql("create table public.t (id int);", { supabase: false })).toEqual([]);
+  });
+
+  it("downgrades exposure findings to low when the Data API is disabled", () => {
+    const f = analyzeSql([{ path: "m.sql", content: "create table public.t (id int);", kind: "migration" }], {
+      supabase: true,
+      exposedSchemas: ["public"],
+      apiDisabled: true,
+    });
+    expect(f.map((x) => [x.ruleId, x.severity])).toEqual([["rls_disabled_in_public", "low"]]);
+    expect(f[0].message).toMatch(/Data API is disabled/);
   });
 
   it("reports RLS enabled with no policies as low (deny-all is safe)", () => {

@@ -1,5 +1,5 @@
 -- Runs as the function owner (admin) and does not pin search_path.
-create or replace function public.get_user_count() -- expect: function_search_path_mutable:high
+create or replace function public.get_user_count() -- expect: function_search_path_mutable:medium
 returns bigint
 language sql
 security definer

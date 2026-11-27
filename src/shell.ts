@@ -102,7 +102,7 @@ export async function analyzeCommand(command: string, cwd: string, config: Confi
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
     const root = findSupabaseRoot(cwd, path.parse(cwd).root);
     if (root) {
-      const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config });
+      const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
       if (blocking.length > 0) {
         const list = blocking.slice(0, 8).map((f) => `  - ${f.file}:${f.line} ${f.ruleId}: ${f.message}`).join("\n");

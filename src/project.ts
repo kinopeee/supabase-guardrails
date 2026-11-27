@@ -26,13 +26,21 @@ export function toPosix(p: string): string {
   return p.split(path.sep).join("/");
 }
 
+function apiSection(supabaseRoot: string): string | undefined {
+  const file = path.join(supabaseRoot, "supabase", "config.toml");
+  if (!fs.existsSync(file)) return undefined;
+  const toml = fs.readFileSync(file, "utf8");
+  return toml.match(/^\[api\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/m)?.[1];
+}
+
+/** `[api] enabled = false` in supabase/config.toml: the Data API (PostgREST) is off locally. */
+export function readApiDisabled(supabaseRoot: string): boolean {
+  return /^\s*enabled\s*=\s*false\b/m.test(apiSection(supabaseRoot) ?? "");
+}
+
 /** Reads `[api] schemas = [...]` from supabase/config.toml. */
 export function readExposedSchemas(supabaseRoot: string): string[] {
-  const file = path.join(supabaseRoot, "supabase", "config.toml");
-  if (!fs.existsSync(file)) return ["public"];
-  const toml = fs.readFileSync(file, "utf8");
-  const section = toml.match(/^\[api\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
-  const m = section?.[1].match(/^\s*schemas\s*=\s*\[([^\]]*)\]/m);
+  const m = apiSection(supabaseRoot)?.match(/^\s*schemas\s*=\s*\[([^\]]*)\]/m);
   if (!m) return ["public"];
   const schemas = [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1]).filter((s) => s !== "graphql_public");
   return schemas.length ? schemas : ["public"];

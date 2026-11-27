@@ -103,12 +103,13 @@ export const RULES: RuleInfo[] = [
   {
     id: "function_search_path_mutable",
     title: "SECURITY DEFINER function without a fixed search_path",
-    severity: "high",
+    severity: "medium",
+    severityNote: "Medium like Supabase's Security Advisor (WARN): it is a hardening gap that needs another mistake to exploit, so hooks warn instead of blocking.",
     category: "functions",
     splinter: "0011_function_search_path_mutable",
     why: "A SECURITY DEFINER function runs with its owner's (admin) rights, and without a fixed search_path a caller can trick it into running their own look-alike tables or functions with those rights.",
     details:
-      "Add `set search_path = ''` to the function definition and write fully qualified names inside it (`public.profiles`, `auth.uid()`). Supabase's Security Advisor flags every function with a mutable search_path as a warning; this checker only reports SECURITY DEFINER functions, where the risk is real privilege escalation.",
+      "Add `set search_path = ''` to the function definition and write fully qualified names inside it (`public.profiles`, `auth.uid()`). Supabase's Security Advisor flags every function with a mutable search_path as a warning; this checker only reports SECURITY DEFINER functions, where a hijack runs with admin rights.",
   },
   {
     id: "drop_table",

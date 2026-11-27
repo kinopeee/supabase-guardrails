@@ -3367,12 +3367,17 @@ var MAX_FILE_BYTES = 512 * 1024;
 function toPosix(p) {
   return p.split(path3.sep).join("/");
 }
-function readExposedSchemas(supabaseRoot) {
+function apiSection(supabaseRoot) {
   const file = path3.join(supabaseRoot, "supabase", "config.toml");
-  if (!fs2.existsSync(file)) return ["public"];
+  if (!fs2.existsSync(file)) return void 0;
   const toml = fs2.readFileSync(file, "utf8");
-  const section = toml.match(/^\[api\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
-  const m = section?.[1].match(/^\s*schemas\s*=\s*\[([^\]]*)\]/m);
+  return toml.match(/^\[api\]\s*$([\s\S]*?)(?=^\[|$(?![\s\S]))/m)?.[1];
+}
+function readApiDisabled(supabaseRoot) {
+  return /^\s*enabled\s*=\s*false\b/m.test(apiSection(supabaseRoot) ?? "");
+}
+function readExposedSchemas(supabaseRoot) {
+  const m = apiSection(supabaseRoot)?.match(/^\s*schemas\s*=\s*\[([^\]]*)\]/m);
   if (!m) return ["public"];
   const schemas = [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1]).filter((s) => s !== "graphql_public");
   return schemas.length ? schemas : ["public"];
@@ -3603,11 +3608,12 @@ var RULES = [
   {
     id: "function_search_path_mutable",
     title: "SECURITY DEFINER function without a fixed search_path",
-    severity: "high",
+    severity: "medium",
+    severityNote: "Medium like Supabase's Security Advisor (WARN): it is a hardening gap that needs another mistake to exploit, so hooks warn instead of blocking.",
     category: "functions",
     splinter: "0011_function_search_path_mutable",
     why: "A SECURITY DEFINER function runs with its owner's (admin) rights, and without a fixed search_path a caller can trick it into running their own look-alike tables or functions with those rights.",
-    details: "Add `set search_path = ''` to the function definition and write fully qualified names inside it (`public.profiles`, `auth.uid()`). Supabase's Security Advisor flags every function with a mutable search_path as a warning; this checker only reports SECURITY DEFINER functions, where the risk is real privilege escalation."
+    details: "Add `set search_path = ''` to the function definition and write fully qualified names inside it (`public.profiles`, `auth.uid()`). Supabase's Security Advisor flags every function with a mutable search_path as a warning; this checker only reports SECURITY DEFINER functions, where a hijack runs with admin rights."
   },
   {
     id: "drop_table",
@@ -4053,6 +4059,7 @@ function splitStatements(sql) {
 }
 function parseSql(sql) {
   const out = { statements: [], errors: [] };
+  if (skipTrivia(sql, 0, sql.length) >= sql.length) return out;
   const starts = lineStarts(sql);
   try {
     parseChunk(sql, 0, starts, out);
@@ -4086,6 +4093,16 @@ function parseSql(sql) {
 }
 
 // src/sql/analyzer.ts
+var API_EXPOSURE_RULES = /* @__PURE__ */ new Set([
+  "rls_disabled_in_public",
+  "policy_exists_rls_disabled",
+  "rls_enabled_no_policy",
+  "rls_policy_always_true",
+  "rls_policy_missing_owner_check",
+  "rls_references_user_metadata",
+  "security_definer_view",
+  "auth_users_exposed"
+]);
 var OWNER_COLUMNS = ["user_id", "owner_id", "author_id", "profile_id", "created_by", "creator_id", "account_id", "uid"];
 var SENSITIVE_COLUMN = /(^|_)(e_?mail|phone|mobile|address|password|passwd|ssn|birth(day|date)?|dob|salary|iban|card_number|credit_card|token|secret|api_key|ip_address)(_|$)/i;
 var API_ROLES = /* @__PURE__ */ new Set(["public", "anon", "authenticated"]);
@@ -4620,7 +4637,7 @@ alter view ${display(v.q)} set schema private;`
     if (!f.definer || f.searchPath) continue;
     findings.push({
       ruleId: "function_search_path_mutable",
-      severity: "high",
+      severity: "medium",
       file: f.created.file,
       line: f.created.line,
       anchor: f.created.anchor,
@@ -4630,6 +4647,13 @@ alter view ${display(v.q)} set schema private;`
 -- fully qualified names inside it (public.my_table, auth.uid()). For an existing function:
 alter function ${display(f.q)} set search_path = '';`
     });
+  }
+  if (options.apiDisabled) {
+    for (const f of findings) {
+      if (!API_EXPOSURE_RULES.has(f.ruleId)) continue;
+      f.severity = "low";
+      f.message += " (The Data API is disabled in supabase/config.toml, so this matters only if your hosted project has it on.)";
+    }
   }
   return findings;
 }
@@ -4824,7 +4848,8 @@ async function runCheck(opts) {
     }).filter((x) => x !== void 0);
     const supabase = config.supabase ?? (group.supabaseRoot ? true : projectSupabase);
     const exposedSchemas = config.exposedSchemas ?? (group.supabaseRoot ? readExposedSchemas(group.supabaseRoot) : ["public"]);
-    raw.push(...analyzeSql(inputs, { supabase, exposedSchemas }));
+    const apiDisabled = !opts.remoteTarget && group.supabaseRoot !== void 0 && readApiDisabled(group.supabaseRoot);
+    raw.push(...analyzeSql(inputs, { supabase, exposedSchemas, apiDisabled }));
     for (const input of inputs) raw.push(...scanSecrets(input.path, input.content, { clientSourceDirs: [] }));
   }
   if (otherFiles.size > 0) {
@@ -5108,7 +5133,7 @@ async function analyzeCommand(command, cwd, config) {
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
     const root = findSupabaseRoot(cwd, path6.parse(cwd).root);
     if (root) {
-      const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config });
+      const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
       if (blocking.length > 0) {
         const list = blocking.slice(0, 8).map((f) => `  - ${f.file}:${f.line} ${f.ruleId}: ${f.message}`).join("\n");

@@ -28,7 +28,20 @@ export interface SqlOptions {
   /** Apply Supabase API-exposure rules (RLS, views). Off for plain Postgres projects. */
   supabase: boolean;
   exposedSchemas: string[];
+  /** `[api] enabled = false` in config.toml: exposure findings are downgraded to low. */
+  apiDisabled?: boolean;
 }
+
+const API_EXPOSURE_RULES = new Set([
+  "rls_disabled_in_public",
+  "policy_exists_rls_disabled",
+  "rls_enabled_no_policy",
+  "rls_policy_always_true",
+  "rls_policy_missing_owner_check",
+  "rls_references_user_metadata",
+  "security_definer_view",
+  "auth_users_exposed",
+]);
 
 interface Loc {
   file: string;
@@ -630,7 +643,7 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
     if (!f.definer || f.searchPath) continue;
     findings.push({
       ruleId: "function_search_path_mutable",
-      severity: "high",
+      severity: "medium",
       file: f.created.file,
       line: f.created.line,
       anchor: f.created.anchor,
@@ -640,6 +653,13 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
     });
   }
 
+  if (options.apiDisabled) {
+    for (const f of findings) {
+      if (!API_EXPOSURE_RULES.has(f.ruleId)) continue;
+      f.severity = "low";
+      f.message += " (The Data API is disabled in supabase/config.toml, so this matters only if your hosted project has it on.)";
+    }
+  }
   return findings;
 }
 

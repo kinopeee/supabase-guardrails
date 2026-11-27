@@ -8,6 +8,7 @@ import {
   isGitIgnored,
   isSupabaseProject,
   projectHints,
+  readApiDisabled,
   readExposedSchemas,
   toPosix,
 } from "./project";
@@ -29,6 +30,8 @@ export interface RunOptions {
   useBaseline?: boolean;
   /** Treat SQL in `overrides` as ad-hoc statements (psql / MCP) rather than migrations. */
   adhocFiles?: Set<string>;
+  /** The SQL is about to reach the hosted project (db push), so a locally disabled API does not count. */
+  remoteTarget?: boolean;
 }
 
 export interface CheckResult {
@@ -111,7 +114,8 @@ export async function runCheck(opts: RunOptions): Promise<CheckResult> {
       .filter((x): x is NonNullable<typeof x> => x !== undefined);
     const supabase = config.supabase ?? (group.supabaseRoot ? true : projectSupabase);
     const exposedSchemas = config.exposedSchemas ?? (group.supabaseRoot ? readExposedSchemas(group.supabaseRoot) : ["public"]);
-    raw.push(...analyzeSql(inputs, { supabase, exposedSchemas }));
+    const apiDisabled = !opts.remoteTarget && group.supabaseRoot !== undefined && readApiDisabled(group.supabaseRoot);
+    raw.push(...analyzeSql(inputs, { supabase, exposedSchemas, apiDisabled }));
     for (const input of inputs) raw.push(...scanSecrets(input.path, input.content, { clientSourceDirs: [] }));
   }
 
