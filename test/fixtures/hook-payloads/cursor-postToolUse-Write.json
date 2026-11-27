@@ -1,0 +1,21 @@
+{
+  "conversation_id": "redacted",
+  "generation_id": "redacted",
+  "model": "claude-opus-5-5-high",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/agent/repos/tmp-cc5130986f0b52b7/scratch-hook-probe.sql",
+    "content": "create table public.probe (id int);\n"
+  },
+  "tool_output": "{\"file_path\":\"/agent/repos/tmp-cc5130986f0b52b7/scratch-hook-probe.sql\",\"success\":true}",
+  "duration": 3.908,
+  "tool_use_id": "toolu_01QnNYbxaVpBwASSXvCwsaje",
+  "session_id": "redacted",
+  "hook_event_name": "postToolUse",
+  "cursor_version": "1.0.0",
+  "workspace_roots": [
+    "/agent/repos/tmp-cc5130986f0b52b7"
+  ],
+  "user_email": null,
+  "transcript_path": null
+}

@@ -4680,7 +4680,8 @@ function checkPolicy(s, name, policy, using, check, t, report) {
         sensitive.length > 0 ? `-- If only the owner should see these rows:
 ${recreate("select")}
 -- If the table must be public, move ${sensitive.join(", ")} to a separate table with stricter policies.` : `-- If this data is private, limit reads to the owner:
-${recreate("select")}`
+${recreate("select")}`,
+        sensitive.length > 0 ? "Anyone covered by this policy can download every row, so personal data like emails or phone numbers can be scraped in one request." : "Everyone covered by this policy can read every row: right for public content (usernames, blog posts), wrong for anything private."
       );
       return;
     }
@@ -5269,10 +5270,12 @@ async function evaluate(action, root, payload) {
       return void 0;
   }
 }
+var DEDUPE_WINDOW_MS = 12e4;
 function claimOnce(payload, phase) {
   const id = payload.tool_use_id;
   if (!id) return true;
-  const dir = path7.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const dir = process.env.SUPABASE_GUARDRAILS_STATE_DIR || path7.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const lock = path7.join(dir, (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
     fs6.mkdirSync(dir, { recursive: true });
     if (Math.random() < 0.05) {
@@ -5282,11 +5285,19 @@ function claimOnce(payload, phase) {
         if (fs6.statSync(p).mtimeMs < cutoff) fs6.rmSync(p, { force: true });
       }
     }
-    const name = (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex");
-    fs6.writeFileSync(path7.join(dir, name), "", { flag: "wx" });
+    fs6.writeFileSync(lock, "", { flag: "wx" });
     return true;
   } catch (err) {
-    return err.code !== "EEXIST";
+    if (err.code !== "EEXIST") return true;
+    try {
+      if (Date.now() - fs6.statSync(lock).mtimeMs > DEDUPE_WINDOW_MS) {
+        fs6.writeFileSync(lock, "");
+        return true;
+      }
+    } catch {
+      return true;
+    }
+    return false;
   }
 }
 function render(dialect, event, outcome) {
@@ -5331,7 +5342,8 @@ function failOpen(dialect, event, err) {
   process.stderr.write(`${message}
 `);
   if (dialect === "cursor") {
-    return { stdout: CURSOR_PRE_EVENTS.has(event) ? JSON.stringify({ permission: "allow" }) : "{}", exitCode: 0, decision: "error" };
+    const pre = !event || CURSOR_PRE_EVENTS.has(event);
+    return { stdout: pre ? JSON.stringify({ permission: "allow" }) : "{}", exitCode: 0, decision: "error" };
   }
   return { stdout: JSON.stringify({ systemMessage: message }), exitCode: 0, decision: "error" };
 }

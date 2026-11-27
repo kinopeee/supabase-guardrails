@@ -1,0 +1,21 @@
+{
+  "conversation_id": "redacted",
+  "generation_id": "redacted",
+  "model": "claude-opus-5-5-high",
+  "tool_name": "Shell",
+  "tool_input": {
+    "command": "ls -la /tmp/hook-log.jsonl 2>&1 && python3 -c \"\nimport json\nfor l in open('/tmp/hook-log.jsonl'):\n    d=json.loads(l); print(json.dumps(d)[:1500]); print()\n\"",
+    "cwd": "",
+    "timeout": 600000
+  },
+  "tool_use_id": "b53ee629-2a2e-49f1-adf6-a42caf5141c6",
+  "cwd": "",
+  "session_id": "redacted",
+  "hook_event_name": "preToolUse",
+  "cursor_version": "1.0.0",
+  "workspace_roots": [
+    "/agent/repos/tmp-cc5130986f0b52b7"
+  ],
+  "user_email": null,
+  "transcript_path": null
+}

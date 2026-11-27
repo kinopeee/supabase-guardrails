@@ -1,0 +1,108 @@
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, expect, it } from "vitest";
+import { FIXTURES } from "./helpers";
+
+const CLI = path.join(__dirname, "..", "dist", "cli.cjs");
+
+function cli(args: string[], cwd: string, input?: string, env: Record<string, string> = {}) {
+  const started = performance.now();
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, input, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", ...env } });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr, ms: performance.now() - started };
+}
+
+function copyFixture(name: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `sbg-${name}-`));
+  fs.cpSync(path.join(FIXTURES, name), dir, { recursive: true });
+  return dir;
+}
+
+describe("CLI (bundled dist/cli.cjs)", () => {
+  it("exits 1 on the bad fixture and 0 on the good one", () => {
+    expect(cli(["check"], path.join(FIXTURES, "bad")).code).toBe(1);
+    expect(cli(["check"], path.join(FIXTURES, "good")).code).toBe(0);
+  });
+
+  it("emits GitHub annotations with file and line", () => {
+    const r = cli(["check", "--format", "github"], path.join(FIXTURES, "bad"));
+    expect(r.stdout).toMatch(/^::error file=supabase\/migrations\/20240101000000_todos_without_rls\.sql,line=3,title=HIGH rls_disabled_in_public::/m);
+    expect(r.stdout).toMatch(/^::warning file=.*update_without_where/m);
+  });
+
+  it("writes a job summary when GITHUB_STEP_SUMMARY is set", () => {
+    const summary = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sbg-sum-")), "summary.md");
+    cli(["check", "--format", "github"], path.join(FIXTURES, "bad"), undefined, { GITHUB_STEP_SUMMARY: summary });
+    const md = fs.readFileSync(summary, "utf8");
+    expect(md).toContain("supabase db advisors");
+    expect(md).toContain("rls_disabled_in_public");
+  });
+
+  it("baseline mode hides existing findings and still reports new ones", () => {
+    const dir = copyFixture("bad");
+    expect(cli(["baseline"], dir).code).toBe(0);
+    expect(cli(["check"], dir).code).toBe(0);
+    fs.writeFileSync(path.join(dir, "supabase", "migrations", "20240201000000_new.sql"), "create table public.payments (id int);\n");
+    const r = cli(["check", "--format", "json"], dir);
+    expect(r.code).toBe(1);
+    const active = JSON.parse(r.stdout).findings.filter((f: any) => !f.baselined && !f.ignored);
+    expect(active.map((f: any) => f.ruleId)).toEqual(["rls_disabled_in_public"]);
+  });
+
+  it("baseline survives unrelated line shifts", () => {
+    const dir = copyFixture("bad");
+    cli(["baseline"], dir);
+    const file = path.join(dir, "supabase", "migrations", "20240105000000_destructive_cleanup.sql");
+    fs.writeFileSync(file, `-- a new comment line\n\n${fs.readFileSync(file, "utf8")}`);
+    expect(cli(["check"], dir).code).toBe(0);
+  });
+
+  it("explains a rule", () => {
+    const r = cli(["explain", "rls_disabled_in_public"], os.tmpdir());
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("Row Level Security");
+  });
+
+  it("answers a hook call in well under a second", () => {
+    const dir = copyFixture("good");
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse",
+      tool_name: "Write",
+      cwd: dir,
+      tool_input: { file_path: path.join(dir, "supabase/migrations/20240301000000_x.sql"), content: "drop table public.todos;" },
+    });
+    const r = cli(["hook", "claude"], dir, payload);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(r.ms).toBeLessThan(1000);
+  });
+});
+
+describe("init", () => {
+  it("adds hooks, rules and CI, and is idempotent", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, ".cursor"));
+    fs.writeFileSync(path.join(dir, ".cursor", "hooks.json"), JSON.stringify({ version: 1, hooks: { stop: [{ command: "./notify.sh" }] } }));
+    fs.writeFileSync(path.join(dir, "AGENTS.md"), "# My app\n\nUse pnpm.\n");
+
+    expect(cli(["init"], dir).code).toBe(0);
+    expect(cli(["init"], dir).code).toBe(0);
+
+    const cursor = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8"));
+    expect(cursor.hooks.stop).toEqual([{ command: "./notify.sh" }]);
+    expect(cursor.hooks.preToolUse).toHaveLength(1);
+    expect(cursor.hooks.preToolUse[0].command).toContain("hook cursor");
+    expect(cursor.hooks.beforeShellExecution).toHaveLength(1);
+
+    const claude = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
+    expect(claude.hooks.PreToolUse).toHaveLength(1);
+    expect(claude.hooks.PreToolUse[0].hooks[0].command).toContain("hook claude");
+
+    const agents = fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8");
+    expect(agents.startsWith("# My app")).toBe(true);
+    expect(agents.match(/supabase-guardrails:start/g)).toHaveLength(1);
+    expect(fs.existsSync(path.join(dir, ".cursor", "rules", "supabase-db-safety.mdc"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, ".github", "workflows", "supabase-guardrails.yml"))).toBe(true);
+  });
+});

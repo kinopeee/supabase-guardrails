@@ -1,0 +1,294 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import { runHook } from "../src/hooks";
+import { FIXTURES } from "./helpers";
+
+const INIT_SQL = `create table public.todos (
+  id bigint generated always as identity primary key,
+  user_id uuid not null references auth.users (id),
+  task text not null
+);
+alter table public.todos enable row level security;
+create policy "own todos" on public.todos for all to authenticated
+  using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
+`;
+
+const VULNERABLE = `create table public.messages (
+  id bigint generated always as identity primary key,
+  sender_id uuid references auth.users,
+  body text
+);
+`;
+
+const FIXED = `${VULNERABLE}alter table public.messages enable row level security;
+create policy "Users can read their own messages" on public.messages
+  for select to authenticated using ((select auth.uid()) = sender_id);
+`;
+
+let project: string;
+let toolUseCounter = 0;
+
+function makeProject(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sbg-hook-"));
+  fs.mkdirSync(path.join(dir, "supabase", "migrations"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "supabase", "config.toml"), '[api]\nschemas = ["public"]\n');
+  fs.writeFileSync(path.join(dir, "supabase", "migrations", "20240101000000_init.sql"), INIT_SQL);
+  return dir;
+}
+
+function payloadFixture(name: string): any {
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "hook-payloads", name), "utf8"));
+}
+
+/** A real payload captured from Cursor, re-pointed at the temp project. */
+function cursorWrite(file: string, content: string, event: "preToolUse" | "postToolUse" = "preToolUse"): string {
+  const p = payloadFixture(event === "preToolUse" ? "cursor-preToolUse-Write.json" : "cursor-postToolUse-Write.json");
+  p.workspace_roots = [project];
+  p.tool_input = { file_path: path.join(project, file), content };
+  p.tool_use_id = `cursor-${++toolUseCounter}`;
+  return JSON.stringify(p);
+}
+
+function cursorShell(command: string): string {
+  const p = payloadFixture("cursor-beforeShellExecution.json");
+  p.workspace_roots = [project];
+  p.command = command;
+  p.tool_use_id = `cursor-${++toolUseCounter}`;
+  return JSON.stringify(p);
+}
+
+function claude(event: "PreToolUse" | "PostToolUse", tool: string, input: Record<string, unknown>): string {
+  return JSON.stringify({
+    session_id: "s1",
+    transcript_path: "/tmp/t.jsonl",
+    cwd: project,
+    permission_mode: "default",
+    hook_event_name: event,
+    tool_name: tool,
+    tool_input: input,
+    tool_use_id: `toolu_${++toolUseCounter}`,
+  });
+}
+
+beforeEach(() => {
+  project = makeProject();
+  process.env.CLAUDE_PROJECT_DIR = project;
+  process.env.SUPABASE_GUARDRAILS_STATE_DIR = path.join(project, ".state");
+});
+
+describe("Cursor hooks (payloads captured from a real Cursor agent)", () => {
+  it("blocks a migration that creates a public table without RLS, with a fix the agent can apply", async () => {
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_messages.sql", VULNERABLE));
+    const out = JSON.parse(r.stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("rls_disabled_in_public");
+    expect(out.agent_message).toContain("alter table public.messages enable row level security;");
+    expect(out.agent_message).toContain("(select auth.uid()) = sender_id");
+    expect(out.agent_message).toMatch(/retry/i);
+    expect(out.user_message).toContain("public.messages");
+  });
+
+  it("allows the fixed migration", async () => {
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_messages.sql", FIXED));
+    expect(JSON.parse(r.stdout)).toEqual({ permission: "allow" });
+  });
+
+  it("uses earlier migrations as context (RLS enabled in a later file is fine)", async () => {
+    const sql = `create policy "read" on public.todos for select to authenticated using ((select auth.uid()) = user_id);`;
+    const r = await runHook(cursorWrite("supabase/migrations/20240103000000_more.sql", sql));
+    expect(JSON.parse(r.stdout).permission).toBe("allow");
+  });
+
+  it("does not block on pre-existing problems in other files", async () => {
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_ok.sql", "create index on public.todos (task);\n"));
+    expect(JSON.parse(r.stdout).permission).toBe("allow");
+  });
+
+  it("blocks DROP TABLE in an edit", async () => {
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_cleanup.sql", "drop table public.todos;\n"));
+    const out = JSON.parse(r.stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("drop_table");
+    expect(out.agent_message).toContain("rename to todos_deprecated");
+  });
+
+  it("blocks a service_role key in a NEXT_PUBLIC_ variable but not the anon key", async () => {
+    const env = fs.readFileSync(path.join(FIXTURES, "bad", ".env.local"), "utf8");
+    const serviceLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY"))!;
+    const anonLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_ANON_KEY"))!;
+    const bad = await runHook(cursorWrite(".env.local", `${anonLine}\n${serviceLine.replace(/ #.*/, "")}\n`));
+    expect(JSON.parse(bad.stdout).permission).toBe("deny");
+    expect(JSON.parse(bad.stdout).agent_message).toContain("service_role_key_exposed");
+    const ok = await runHook(cursorWrite(".env.local", `${anonLine}\n`));
+    expect(JSON.parse(ok.stdout).permission).toBe("allow");
+  });
+
+  it("adds medium findings as context after the write (postToolUse)", async () => {
+    const file = path.join(project, "supabase", "migrations", "20240102000000_backfill.sql");
+    fs.writeFileSync(file, "update public.todos set task = trim(task);\n");
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_backfill.sql", "", "postToolUse"));
+    const out = JSON.parse(r.stdout);
+    expect(out.additional_context).toContain("update_without_where");
+    expect(out.additional_context).toContain("where task is null");
+  });
+
+  it("ignores files that cannot contain database risks", async () => {
+    const r = await runHook(cursorWrite("README.md", "drop table public.todos;"));
+    expect(JSON.parse(r.stdout)).toEqual({ permission: "allow" });
+  });
+
+  it("respects ignorePaths from supabase-guardrails.json", async () => {
+    fs.writeFileSync(path.join(project, "supabase-guardrails.json"), JSON.stringify({ ignorePaths: ["scratch/**"] }));
+    const r = await runHook(cursorWrite("scratch/try.sql", "drop table public.todos;"));
+    expect(JSON.parse(r.stdout).permission).toBe("allow");
+  });
+
+  it("runs once when two hook configs fire for the same tool call", async () => {
+    const payload = cursorWrite("supabase/migrations/20240102000000_cleanup.sql", "drop table public.todos;\n");
+    const first = await runHook(payload);
+    const second = await runHook(payload);
+    expect(JSON.parse(first.stdout).permission).toBe("deny");
+    expect(JSON.parse(second.stdout).permission).toBe("allow");
+  });
+});
+
+describe("Cursor shell hooks", () => {
+  it("blocks resetting the linked database", async () => {
+    const out = JSON.parse((await runHook(cursorShell("npx supabase db reset --linked"))).stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("remote_db_reset");
+  });
+
+  it("allows a local reset", async () => {
+    expect(JSON.parse((await runHook(cursorShell("supabase db reset"))).stdout).permission).toBe("allow");
+  });
+
+  it("checks inline SQL passed to psql", async () => {
+    const out = JSON.parse((await runHook(cursorShell(`psql "$DATABASE_URL" -c "delete from public.todos"`))).stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("delete_without_where");
+    const ok = JSON.parse((await runHook(cursorShell(`psql "$DATABASE_URL" -c "delete from public.todos where id = 3"`))).stdout);
+    expect(ok.permission).toBe("allow");
+  });
+
+  it("checks heredoc SQL", async () => {
+    const cmd = `psql "$DATABASE_URL" <<'SQL'\nalter table public.todos disable row level security;\nSQL`;
+    const out = JSON.parse((await runHook(cursorShell(cmd))).stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("rls_disabled_in_public");
+  });
+
+  it("blocks supabase db push while migrations have high-severity findings", async () => {
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240105000000_bad.sql"), VULNERABLE);
+    const out = JSON.parse((await runHook(cursorShell("supabase db push"))).stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("unsafe_db_push");
+    expect(out.agent_message).toContain("20240105000000_bad.sql");
+    expect(JSON.parse((await runHook(cursorShell("supabase db push --dry-run"))).stdout).permission).toBe("allow");
+  });
+
+  it("allows supabase db push when migrations are clean", async () => {
+    expect(JSON.parse((await runHook(cursorShell("supabase db push"))).stdout).permission).toBe("allow");
+  });
+
+  it("asks before deleting a migration file", async () => {
+    const out = JSON.parse((await runHook(cursorShell("rm supabase/migrations/20240101000000_init.sql"))).stdout);
+    expect(out.permission).toBe("ask");
+  });
+});
+
+describe("Claude Code hooks", () => {
+  it("denies a Write with hookSpecificOutput and a reason Claude can act on", async () => {
+    const r = await runHook(claude("PreToolUse", "Write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: VULNERABLE }));
+    const out = JSON.parse(r.stdout);
+    expect(out.hookSpecificOutput.hookEventName).toBe("PreToolUse");
+    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain("enable row level security");
+  });
+
+  it("prints nothing on allow, so Claude's normal permission flow is unchanged", async () => {
+    const r = await runHook(claude("PreToolUse", "Write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: FIXED }));
+    expect(r.stdout).toBe("");
+  });
+
+  it("applies an Edit to the current file before checking", async () => {
+    const file = path.join(project, "supabase/migrations/20240101000000_init.sql");
+    const r = await runHook(
+      claude("PreToolUse", "Edit", {
+        file_path: file,
+        old_string: "alter table public.todos enable row level security;",
+        new_string: "alter table public.todos disable row level security;",
+      }),
+    );
+    expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("applies MultiEdit edits in order", async () => {
+    const file = path.join(project, "supabase/migrations/20240101000000_init.sql");
+    const r = await runHook(
+      claude("PreToolUse", "MultiEdit", {
+        file_path: file,
+        edits: [
+          { old_string: "task text not null", new_string: "task text" },
+          { old_string: "using ((select auth.uid()) = user_id) with check", new_string: "using (true) with check" },
+        ],
+      }),
+    );
+    const out = JSON.parse(r.stdout);
+    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain("rls_policy_always_true");
+  });
+
+  it("checks Bash commands", async () => {
+    const r = await runHook(claude("PreToolUse", "Bash", { command: "supabase db reset --db-url postgres://x" }));
+    expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("checks SQL sent through the Supabase MCP server", async () => {
+    const exec = await runHook(claude("PreToolUse", "mcp__supabase__execute_sql", { project_id: "x", query: "truncate public.todos" }));
+    expect(JSON.parse(exec.stdout).hookSpecificOutput.permissionDecisionReason).toContain("truncate");
+    const mig = await runHook(claude("PreToolUse", "mcp__supabase__apply_migration", { project_id: "x", name: "messages", query: VULNERABLE }));
+    expect(JSON.parse(mig.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    const ok = await runHook(claude("PreToolUse", "mcp__supabase__execute_sql", { project_id: "x", query: "select count(*) from public.todos" }));
+    expect(ok.stdout).toBe("");
+  });
+
+  it("feeds medium findings back after the write (PostToolUse)", async () => {
+    const file = path.join(project, "supabase/migrations/20240102000000_p.sql");
+    fs.writeFileSync(file, `create policy "team edit" on public.todos for update to authenticated using (auth.uid() is not null);\n`);
+    const out = JSON.parse((await runHook(claude("PostToolUse", "Write", { file_path: file, content: "" }))).stdout);
+    expect(out.hookSpecificOutput.additionalContext).toContain("rls_policy_missing_owner_check");
+    expect(out.decision).toBeUndefined();
+  });
+});
+
+describe("fail-open behavior", () => {
+  it("never breaks the session on bad input (Claude)", async () => {
+    const r = await runHook("{not json", { hint: "claude" });
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(r.stdout).systemMessage).toMatch(/hook error/);
+  });
+
+  it("never breaks the session on bad input (Cursor)", async () => {
+    const r = await runHook("{not json", { hint: "cursor" });
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ permission: "allow" });
+  });
+
+  it("allows unparseable SQL instead of blocking", async () => {
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_wip.sql", "create table public.half_written (\n  id bigint"));
+    expect(JSON.parse(r.stdout).permission).toBe("allow");
+  });
+
+  it("writes a decision log when asked", async () => {
+    const log = path.join(project, "hook.log");
+    await runHook(cursorWrite("supabase/migrations/20240102000000_m.sql", VULNERABLE), { logFile: log });
+    const entry = JSON.parse(fs.readFileSync(log, "utf8").trim());
+    expect(entry.decision).toBe("deny");
+    expect(entry.rules).toContain("high:rls_disabled_in_public");
+    expect(entry.ms).toBeLessThan(1000);
+  });
+});

@@ -181,10 +181,13 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
 }
 
 /** Two configs (e.g. .cursor/hooks.json and .claude/settings.json) can run us for the same tool call. */
+const DEDUPE_WINDOW_MS = 120_000;
+
 function claimOnce(payload: any, phase: string): boolean {
   const id = payload.tool_use_id;
   if (!id) return true;
-  const dir = path.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const dir = process.env.SUPABASE_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const lock = path.join(dir, createHash("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
     fs.mkdirSync(dir, { recursive: true });
     if (Math.random() < 0.05) {
@@ -194,11 +197,20 @@ function claimOnce(payload: any, phase: string): boolean {
         if (fs.statSync(p).mtimeMs < cutoff) fs.rmSync(p, { force: true });
       }
     }
-    const name = createHash("sha1").update(`${id}:${phase}`).digest("hex");
-    fs.writeFileSync(path.join(dir, name), "", { flag: "wx" });
+    fs.writeFileSync(lock, "", { flag: "wx" });
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== "EEXIST";
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return true;
+    // Duplicate configs fire within milliseconds; an old lock means a reused id.
+    try {
+      if (Date.now() - fs.statSync(lock).mtimeMs > DEDUPE_WINDOW_MS) {
+        fs.writeFileSync(lock, "");
+        return true;
+      }
+    } catch {
+      return true;
+    }
+    return false;
   }
 }
 
@@ -248,7 +260,9 @@ function failOpen(dialect: Dialect, event: string, err: unknown): HookResult {
   const message = `supabase-guardrails hook error (the action was allowed): ${(err as Error)?.message ?? String(err)}`;
   process.stderr.write(`${message}\n`);
   if (dialect === "cursor") {
-    return { stdout: CURSOR_PRE_EVENTS.has(event) ? JSON.stringify({ permission: "allow" }) : "{}", exitCode: 0, decision: "error" };
+    // With an unreadable payload the event is unknown; "allow" is harmless for post events.
+    const pre = !event || CURSOR_PRE_EVENTS.has(event);
+    return { stdout: pre ? JSON.stringify({ permission: "allow" }) : "{}", exitCode: 0, decision: "error" };
   }
   return { stdout: JSON.stringify({ systemMessage: message }), exitCode: 0, decision: "error" };
 }
