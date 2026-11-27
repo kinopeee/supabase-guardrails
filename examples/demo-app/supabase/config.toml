@@ -1,0 +1,6 @@
+project_id = "guardrails-demo"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "graphql_public"]

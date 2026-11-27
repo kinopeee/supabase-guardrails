@@ -1,0 +1,10 @@
+{
+  "name": "guardrails-demo-app",
+  "private": true,
+  "description": "A tiny Supabase + Next.js app used to demo supabase-guardrails. Not meant to run.",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0",
+    "next": "^15.0.0",
+    "react": "^19.0.0"
+  }
+}

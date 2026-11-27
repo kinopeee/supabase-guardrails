@@ -128,7 +128,17 @@ export async function analyzeCommand(command: string, cwd: string, config: Confi
     );
   }
 
-  if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
+  // Writing a migration through the shell (cat > file <<EOF, tee, echo >>) gets the same check as a file write.
+  const written = cmd.match(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]*supabase\/migrations\/[^\s'";&|]+\.sql)/);
+  if (written) {
+    const target = path.resolve(cwd, written[1]);
+    const root = findSupabaseRoot(path.dirname(target), path.parse(target).root);
+    const sql = extractSql(cmd, cwd).join(";\n");
+    if (root && sql.trim()) {
+      const label = path.relative(cwd, target).split(path.sep).join("/");
+      findings.push(...(await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root })));
+    }
+  } else if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
     const sql = extractSql(cmd, cwd).join(";\n");
     if (sql.trim()) findings.push(...(await analyzeSqlText(sql, cwd, config, { kind: "adhoc", label: COMMAND_LABEL })));
   }

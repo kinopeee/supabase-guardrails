@@ -202,6 +202,16 @@ describe("Cursor shell hooks", () => {
     expect(JSON.parse((await runHook(cursorShell("supabase db push"))).stdout).permission).toBe("allow");
   });
 
+  it("checks migrations written through the shell like file writes", async () => {
+    const bad = `cat > supabase/migrations/20240107000000_messages.sql <<'EOF'\n${VULNERABLE}EOF`;
+    const out = JSON.parse((await runHook(cursorShell(bad))).stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("supabase/migrations/20240107000000_messages.sql");
+    expect(out.agent_message).toContain("enable row level security");
+    const good = `cat > supabase/migrations/20240107000000_messages.sql <<'EOF'\n${FIXED}EOF`;
+    expect(JSON.parse((await runHook(cursorShell(good))).stdout).permission).toBe("allow");
+  });
+
   it("asks before deleting a migration file", async () => {
     const out = JSON.parse((await runHook(cursorShell("rm supabase/migrations/20240101000000_init.sql"))).stdout);
     expect(out.permission).toBe("ask");

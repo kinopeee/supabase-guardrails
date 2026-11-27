@@ -1576,12 +1576,12 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(75);
           }
           var old_node = FS.lookupNode(old_dir, old_name);
-          var relative6 = PATH_FS.relative(old_path, new_dirname);
-          if (relative6.charAt(0) !== ".") {
+          var relative7 = PATH_FS.relative(old_path, new_dirname);
+          if (relative7.charAt(0) !== ".") {
             throw new FS.ErrnoError(28);
           }
-          relative6 = PATH_FS.relative(new_path, old_dirname);
-          if (relative6.charAt(0) !== ".") {
+          relative7 = PATH_FS.relative(new_path, old_dirname);
+          if (relative7.charAt(0) !== ".") {
             throw new FS.ErrnoError(55);
           }
           var new_node;
@@ -5158,7 +5158,16 @@ ${list}`,
       )
     );
   }
-  if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
+  const written = cmd.match(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]*supabase\/migrations\/[^\s'";&|]+\.sql)/);
+  if (written) {
+    const target = path6.resolve(cwd, written[1]);
+    const root = findSupabaseRoot(path6.dirname(target), path6.parse(target).root);
+    const sql = extractSql(cmd, cwd).join(";\n");
+    if (root && sql.trim()) {
+      const label = path6.relative(cwd, target).split(path6.sep).join("/");
+      findings.push(...await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root }));
+    }
+  } else if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
     const sql = extractSql(cmd, cwd).join(";\n");
     if (sql.trim()) findings.push(...await analyzeSqlText(sql, cwd, config, { kind: "adhoc", label: COMMAND_LABEL }));
   }

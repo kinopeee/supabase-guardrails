@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|Bash|mcp__.*(execute_sql|apply_migration)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR\"/dist/cli.cjs hook claude --log \"$CLAUDE_PROJECT_DIR\"/.supabase-guardrails-hooks.log",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR\"/dist/cli.cjs hook claude --log \"$CLAUDE_PROJECT_DIR\"/.supabase-guardrails-hooks.log",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
