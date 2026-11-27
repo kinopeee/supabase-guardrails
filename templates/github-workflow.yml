@@ -14,22 +14,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
       # Fails on high-severity findings and annotates the PR diff.
-      - run: npx --yes supabase-guardrails@0 check --format github
+      # Same thing without the action: npx --yes supabase-guardrails@0 check --format github
+      - uses: kinopee/supabase-guardrails@v0
 
   advisors:
-    # Optional but recommended: Supabase's own Security Advisor (splinter) on a throwaway
-    # local database built from your migrations. It sees things a static check cannot.
+    # Recommended: Supabase's own Security Advisor (splinter) on a throwaway local database
+    # built from your migrations. It sees things a static check cannot. Needs supabase/config.toml.
     name: Supabase Security Advisor
-    if: hashFiles('supabase/config.toml') != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: supabase/setup-cli@v1
+      - id: detect
+        run: |
+          if [ -f supabase/config.toml ]; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "No supabase/config.toml, skipping."; fi
+      - if: steps.detect.outputs.found == 'true'
+        uses: supabase/setup-cli@v1
         with:
           version: latest
-      - run: supabase db start
-      - run: supabase db advisors --type security --fail-on error
+      - if: steps.detect.outputs.found == 'true'
+        run: supabase db start
+      - if: steps.detect.outputs.found == 'true'
+        run: supabase db advisors --type security --fail-on error

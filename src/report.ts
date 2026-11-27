@@ -34,7 +34,8 @@ export function summarize(findings: Finding[]): Summary {
 
 export function formatText(findings: Finding[], opts: { failOn: Severity; filesChecked: number; minSeverity?: Severity }): string {
   const min = SEVERITY_RANK[opts.minSeverity ?? "low"];
-  const shown = activeFindings(findings).filter((f) => SEVERITY_RANK[f.severity] >= min);
+  const active = activeFindings(findings);
+  const shown = active.filter((f) => SEVERITY_RANK[f.severity] >= min);
   const out: string[] = [];
   for (const f of shown) {
     out.push(`${paint("1", `${f.file}:${f.line}`)}  ${paint(SEV_COLOR[f.severity], SEV_LABEL[f.severity])}  ${paint("36", f.ruleId)}`);
@@ -58,7 +59,7 @@ export function formatText(findings: Finding[], opts: { failOn: Severity; filesC
   out.push(`${opts.filesChecked} file${opts.filesChecked === 1 ? "" : "s"} checked: ${parts.join(", ")}${extra.length ? ` (${extra.join(", ")})` : ""}.`);
   if (fails.length) {
     out.push(paint("1;31", `Failed: ${fails.length} finding${fails.length === 1 ? "" : "s"} at or above "${opts.failOn}".`));
-  } else if (shown.length === 0) {
+  } else if (active.length === 0) {
     out.push(paint("32", "No problems found."));
   } else {
     out.push(paint("32", `Passed (nothing at or above "${opts.failOn}").`));
@@ -82,14 +83,18 @@ function escapeProp(s: string): string {
   return escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
 }
 
-/** GitHub Actions workflow commands: inline PR annotations. */
-export function formatGithub(findings: Finding[]): string {
+/**
+ * GitHub Actions workflow commands: inline PR annotations.
+ * `pathPrefix` makes paths repo-relative when the check runs in a subdirectory.
+ */
+export function formatGithub(findings: Finding[], pathPrefix = ""): string {
   const level: Record<Severity, string> = { high: "error", medium: "warning", low: "notice" };
+  const prefix = pathPrefix && !pathPrefix.endsWith("/") ? `${pathPrefix}/` : pathPrefix;
   return activeFindings(findings)
     .map((f) => {
       const title = `${SEV_LABEL[f.severity]} ${f.ruleId}`;
       const body = `${f.message}\nWhy: ${f.why}\nFix:\n${f.fix}`;
-      return `::${level[f.severity]} file=${escapeProp(f.file)},line=${f.line},title=${escapeProp(title)}::${escapeData(body)}`;
+      return `::${level[f.severity]} file=${escapeProp(prefix + f.file)},line=${f.line},title=${escapeProp(title)}::${escapeData(body)}`;
     })
     .join("\n");
 }

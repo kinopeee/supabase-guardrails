@@ -4909,7 +4909,8 @@ function summarize(findings) {
 }
 function formatText(findings, opts) {
   const min = SEVERITY_RANK[opts.minSeverity ?? "low"];
-  const shown = activeFindings(findings).filter((f) => SEVERITY_RANK[f.severity] >= min);
+  const active = activeFindings(findings);
+  const shown = active.filter((f) => SEVERITY_RANK[f.severity] >= min);
   const out = [];
   for (const f of shown) {
     out.push(`${paint("1", `${f.file}:${f.line}`)}  ${paint(SEV_COLOR[f.severity], SEV_LABEL[f.severity])}  ${paint("36", f.ruleId)}`);
@@ -4933,7 +4934,7 @@ function formatText(findings, opts) {
   out.push(`${opts.filesChecked} file${opts.filesChecked === 1 ? "" : "s"} checked: ${parts.join(", ")}${extra.length ? ` (${extra.join(", ")})` : ""}.`);
   if (fails.length) {
     out.push(paint("1;31", `Failed: ${fails.length} finding${fails.length === 1 ? "" : "s"} at or above "${opts.failOn}".`));
-  } else if (shown.length === 0) {
+  } else if (active.length === 0) {
     out.push(paint("32", "No problems found."));
   } else {
     out.push(paint("32", `Passed (nothing at or above "${opts.failOn}").`));
@@ -4953,15 +4954,16 @@ function escapeData(s) {
 function escapeProp(s) {
   return escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
 }
-function formatGithub(findings) {
+function formatGithub(findings, pathPrefix = "") {
   const level = { high: "error", medium: "warning", low: "notice" };
+  const prefix = pathPrefix && !pathPrefix.endsWith("/") ? `${pathPrefix}/` : pathPrefix;
   return activeFindings(findings).map((f) => {
     const title = `${SEV_LABEL[f.severity]} ${f.ruleId}`;
     const body = `${f.message}
 Why: ${f.why}
 Fix:
 ${f.fix}`;
-    return `::${level[f.severity]} file=${escapeProp(f.file)},line=${f.line},title=${escapeProp(title)}::${escapeData(body)}`;
+    return `::${level[f.severity]} file=${escapeProp(prefix + f.file)},line=${f.line},title=${escapeProp(title)}::${escapeData(body)}`;
   }).join("\n");
 }
 function formatMarkdownSummary(findings, failOn) {
@@ -5619,7 +5621,9 @@ async function main(argv) {
       const result = await checkTargets(rest, cwd, { config, useBaseline: !args.flags["no-baseline"] });
       if (format === "json") console.log(formatJson(result.findings, { failOn, filesChecked: result.filesChecked }));
       else if (format === "github") {
-        const annotations = formatGithub(result.findings);
+        const workspace = process.env.GITHUB_WORKSPACE;
+        const rel = workspace ? path9.relative(workspace, cwd).split(path9.sep).join("/") : "";
+        const annotations = formatGithub(result.findings, rel.startsWith("..") ? "" : rel);
         if (annotations) console.log(annotations);
         console.log(formatText(result.findings, { failOn, filesChecked: result.filesChecked, minSeverity: "medium" }));
         if (process.env.GITHUB_STEP_SUMMARY) {

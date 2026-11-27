@@ -93,7 +93,9 @@ async function main(argv: string[]): Promise<number> {
       const result = await checkTargets(rest, cwd, { config, useBaseline: !args.flags["no-baseline"] });
       if (format === "json") console.log(formatJson(result.findings, { failOn, filesChecked: result.filesChecked }));
       else if (format === "github") {
-        const annotations = formatGithub(result.findings);
+        const workspace = process.env.GITHUB_WORKSPACE;
+        const rel = workspace ? path.relative(workspace, cwd).split(path.sep).join("/") : "";
+        const annotations = formatGithub(result.findings, rel.startsWith("..") ? "" : rel);
         if (annotations) console.log(annotations);
         console.log(formatText(result.findings, { failOn, filesChecked: result.filesChecked, minSeverity: "medium" }));
         if (process.env.GITHUB_STEP_SUMMARY) {

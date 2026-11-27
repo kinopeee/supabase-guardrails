@@ -1,0 +1,16 @@
+{
+  "name": "supabase-guardrails",
+  "owner": {
+    "name": "Kinopee"
+  },
+  "metadata": {
+    "description": "Database-safety guardrails for Supabase apps built with AI agents."
+  },
+  "plugins": [
+    {
+      "name": "supabase-guardrails",
+      "source": "./",
+      "description": "Hooks and a skill that keep AI agents from shipping Supabase tables without RLS, destructive SQL and leaked keys."
+    }
+  ]
+}

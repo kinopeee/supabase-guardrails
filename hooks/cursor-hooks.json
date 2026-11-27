@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "node ./dist/cli.cjs hook cursor",
+        "matcher": "Write|MCP:.*(execute_sql|apply_migration)",
+        "timeout": 15
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "node ./dist/cli.cjs hook cursor",
+        "matcher": "Write",
+        "timeout": 15
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "node ./dist/cli.cjs hook cursor",
+        "matcher": "supabase|psql|pgcli|migrations",
+        "timeout": 15
+      }
+    ]
+  }
+}

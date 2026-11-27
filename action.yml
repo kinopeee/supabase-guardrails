@@ -1,0 +1,34 @@
+name: Supabase Guardrails
+description: Static database-safety check for Supabase projects (RLS, destructive SQL, leaked keys) with PR annotations. No database needed.
+author: Kinopee
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Directory to check, relative to the repository root.
+    required: false
+    default: "."
+  fail-on:
+    description: Fail the job when findings at or above this severity remain (high, medium or low).
+    required: false
+    default: high
+  args:
+    description: Extra arguments for `supabase-guardrails check`, e.g. `--no-baseline` or specific paths.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: supabase-guardrails check
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        GUARDRAILS_CLI: ${{ github.action_path }}/dist/cli.cjs
+        GUARDRAILS_FAIL_ON: ${{ inputs.fail-on }}
+        GUARDRAILS_ARGS: ${{ inputs.args }}
+      run: |
+        # shellcheck disable=SC2086
+        node "$GUARDRAILS_CLI" check --format github --fail-on "$GUARDRAILS_FAIL_ON" $GUARDRAILS_ARGS
