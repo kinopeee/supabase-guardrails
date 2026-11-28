@@ -126,11 +126,55 @@ The GitHub Action is smoke-tested in CI: it passes on the good fixture and is ex
 
 ## Claude Code
 
-**Not verified live.** No Claude Code CLI or API key was available in the test environment. The Claude Code output format was implemented from the hooks documentation and tested by replaying payloads in that format through the same entry point:
+The Claude Code output format was implemented from the hooks documentation and tested by replaying payloads in that format through the same entry point:
 
 - `PreToolUse` deny with `permissionDecisionReason`;
 - no output on allow;
 - `PostToolUse` `additionalContext`;
 - `PostToolUse` and `PostToolUseFailure` `decision: "block"` after a `Bash` command changed a migration or env file.
+
+### Live session: files changed by a shell command
+
+**Setup.** Claude Code 2.1.332 on macOS, with this repository's [`.claude/settings.json`](../.claude/settings.json) active. The agent ran real commands against a copy of [`test/fixtures/good/`](../test/fixtures/good) outside the repository. Each command used `sed -i` to turn `enable row level security` into `disable row level security` in one migration.
+
+| Command | Event Claude Code fired | Result |
+| --- | --- | --- |
+| `sed -i ...` (succeeds) | `PostToolUse` | **Found.** The agent received a blocking error with `rls_disabled_in_public` (high) and the SQL to paste |
+| `sed -i ... && false` (exit code 1) | `PostToolUseFailure` | **Found.** Same message, also as a blocking error |
+| `sed -i ...` that puts the line back | `PostToolUse` | No output, as intended |
+| `sleep 3 && sed -i ...` started in the background | `PostToolUse`, 0.15 s after the start | **Not found.** The hook ran before the file changed, and nothing ran when the command finished |
+
+What this shows:
+
+- `decision: "block"` reaches the agent from both `PostToolUse` and `PostToolUseFailure`.
+- **Background commands are a gap.** Claude Code fires `PostToolUse` when a background command starts. Any hook that looks at the result of a command has this limit. `PreToolUse` checks do not. This was observed once, on the version above.
+- On a high finding the agent received the same message twice, as the block reason and as added context.
+- The file was outside the project, so its path was shown as `../../../../private/tmp/...`.
+
+### Live session: the hook log
+
+The same session logged every hook call with `--log`: 224 calls in about four hours of work on this repository.
+
+| Result | Calls |
+| --- | --- |
+| Allowed, no output | 219 |
+| Found on purpose (the two `sed -i` tests above) | 2 |
+| Denied or asked, and wrong | 3 |
+
+- **The 3 wrong results had one cause.** The command wrote a test or a script that contained `supabase db reset --linked` or `rm supabase/migrations/...` as text. Commands are matched as text, so they were treated as if they ran it. Work on this project handles such strings far more often than work on an app does, so this rate should not be read as typical.
+- **No real mistake by the agent was stopped in this session.** The work was on the checker itself, not on a database.
+- **In-process time** (without Node startup):
+
+  | Hook call | n | p50 | max |
+  | --- | --- | --- | --- |
+  | `PreToolUse` for `Bash` (records the watched files) | 90 | 31 ms | 85 ms |
+  | `PostToolUse` for `Bash` | 77 | 4 ms | 35 ms |
+  | `PreToolUse` for `Write` and `Edit` | 28 | 7 ms | 25 ms |
+
+### Not verified live in Claude Code
+
+- Denying a file write (`Write`, `Edit`, `MultiEdit`). All 28 writes in the session were allowed.
+- The Supabase MCP checks.
+- Hooks installed by `init` or by the plugin. The session used this repository's own settings, which call `dist/cli.cjs` directly.
 
 Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`. In the cloud agent session above, only the Cursor-format hooks ran: all 124 logged calls were Cursor payloads. If something differs in Claude Code, please open an issue with the payload, which `hook claude --log file` records.

@@ -182,10 +182,22 @@ Use splinter or the advisors as the source of truth on a real database. Use supa
 What this project adds:
 
 - **Write-time hooks.** The agent gets the reason and the fix in the same turn, before anything is saved or run.
+- **The same answer every time.** A good model writes correct SQL most of the time. A hook checks every time, and does not depend on the model getting it right.
 - **No database needed.** The findings are explained for people who have never written a policy.
 - **One checker** behind the hooks, the CLI and CI.
 - **`service_role` vs `anon` key detection** by decoding the JWT `role` claim. Generic secret scanners can't tell the two apart.
 - **Small, MIT-licensed, and no upsell.**
+
+## What the hooks do not catch
+
+The hooks are a fast first check, not the only one. They do not see:
+
+- a file changed by a shell command that runs in the background;
+- a file changed by a shell command in Cursor (Claude Code checks these after the command);
+- SQL that a script sends to the database itself;
+- changes made in the Supabase dashboard.
+
+So also run the check in CI, and use Supabase's Security Advisor on the real database. [docs/hooks.md](docs/hooks.md#limits) has the details.
 
 ## Related tools
 
@@ -209,9 +221,13 @@ Several good projects tackle parts of this problem; pick what fits:
 - **The live Cursor agent was blocked, then fixed it.**
   - A migration without RLS and with `USING (true)` on writes was denied. The agent applied the suggested SQL and the retry was allowed.
   - Also denied in the live session: `supabase db reset --linked`, `psql -c "delete from public.comments"`, and a heredoc that disabled RLS in a migration.
+- **A live Claude Code session caught a file changed by `sed -i`.**
+  - A command turned RLS off in a migration. The agent was told, with the SQL to paste, both when the command succeeded and when it failed.
+  - A command started in the background was **not** caught: Claude Code runs the hook when such a command starts, not when it finishes.
 - **The false-positive numbers.**
   - The good fixtures produce 0 high and 0 medium findings.
   - Across 20 example projects in the `supabase/supabase` repo, every high and medium finding was a true positive. The 3 highs are tables without RLS on an enabled API, which splinter also reports.
+  - Shell commands are matched as text. In 224 hook calls while developing this project, 3 commands were stopped only because they mentioned a dangerous command in a test or script.
 - **Fast, and fails open.**
   - In-process hook checks: p50 13 ms, p95 37 ms. A full hook call including Node startup: about 150 ms.
   - If the checker itself fails, the agent is allowed to continue and the error is logged.
