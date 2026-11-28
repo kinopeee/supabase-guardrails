@@ -390,6 +390,20 @@ describe("Devin cloud hooks", () => {
     expect(JSON.parse(r.stdout).decision).toBe("block");
   });
 
+  it("reads coordinated multi-file migrations together", async () => {
+    const patch = `*** Begin Patch
+*** Add File: supabase/migrations/20240102000000_messages.sql
++${VULNERABLE.replaceAll("\n", "\n+")}
+*** Add File: supabase/migrations/20240103000000_messages_rls.sql
++alter table public.messages enable row level security;
++create policy "own messages" on public.messages for all to authenticated
++  using ((select auth.uid()) = sender_id) with check ((select auth.uid()) = sender_id);
+*** End Patch
+`;
+    const r = await runHook(devin("apply_patch", { input: patch }), { hint: "devin" });
+    expect(r.stdout).toBe("");
+  });
+
   it("uses the apply_patch move destination", async () => {
     const patch = `*** Begin Patch
 *** Update File: supabase/migrations/20240101000000_init.sql

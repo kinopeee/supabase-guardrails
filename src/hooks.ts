@@ -173,15 +173,10 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write" };
     }
     case "patchwrite": {
-      const findings: Finding[] = [];
-      const targets: string[] = [];
-      for (const file of action.files) {
-        if (file.content === undefined) continue;
-        const abs = path.resolve(root, file.filePath);
-        const config = loadConfig(path.dirname(abs), root);
-        findings.push(...(await checkFile(abs, root, file.content)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem));
-        targets.push(toPosix(path.relative(root, abs)));
-      }
+      const targets = action.files.map((file) => toPosix(path.relative(root, path.resolve(root, file.filePath))));
+      const firstAbs = path.resolve(root, action.files[0].filePath);
+      const config = loadConfig(path.dirname(firstAbs), root);
+      const findings = (await checkPatchFiles(action.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
       return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target: targets.join(", "), what: "edit" };
     }
     case "patchpost": {
@@ -216,6 +211,26 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
     default:
       return undefined;
   }
+}
+
+async function checkPatchFiles(files: PatchedFile[], root: string): Promise<Finding[]> {
+  const overrides = new Map<string, string>();
+  const sqlFiles: string[] = [];
+  for (const file of files) {
+    if (file.content === undefined) continue;
+    const abs = path.resolve(root, file.filePath);
+    overrides.set(abs, file.content);
+    if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(abs))) {
+      const sbRoot = findSupabaseRoot(path.dirname(abs), root);
+      if (sbRoot) sqlFiles.push(...migrationFiles(sbRoot));
+    }
+  }
+  const first = files[0];
+  if (!first || overrides.size === 0) return [];
+  const firstAbs = path.resolve(root, first.filePath);
+  const config = loadConfig(path.dirname(firstAbs), root);
+  const res = await runCheck({ cwd: root, sqlFiles, otherFiles: [], config, overrides, onlyFiles: new Set(overrides.keys()) });
+  return activeFindings(res.findings);
 }
 
 /** Two configs (e.g. .cursor/hooks.json and .claude/settings.json) can run us for the same tool call. */

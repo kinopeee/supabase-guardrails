@@ -5424,15 +5424,10 @@ async function evaluate(action, root, payload) {
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path8.relative(root, abs)), what: "write" };
     }
     case "patchwrite": {
-      const findings = [];
-      const targets = [];
-      for (const file of action.files) {
-        if (file.content === void 0) continue;
-        const abs = path8.resolve(root, file.filePath);
-        const config = loadConfig(path8.dirname(abs), root);
-        findings.push(...(await checkFile(abs, root, file.content)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem));
-        targets.push(toPosix(path8.relative(root, abs)));
-      }
+      const targets = action.files.map((file) => toPosix(path8.relative(root, path8.resolve(root, file.filePath))));
+      const firstAbs = path8.resolve(root, action.files[0].filePath);
+      const config = loadConfig(path8.dirname(firstAbs), root);
+      const findings = (await checkPatchFiles(action.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
       return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target: targets.join(", "), what: "edit" };
     }
     case "patchpost": {
@@ -5464,6 +5459,25 @@ async function evaluate(action, root, payload) {
     default:
       return void 0;
   }
+}
+async function checkPatchFiles(files, root) {
+  const overrides = /* @__PURE__ */ new Map();
+  const sqlFiles = [];
+  for (const file of files) {
+    if (file.content === void 0) continue;
+    const abs = path8.resolve(root, file.filePath);
+    overrides.set(abs, file.content);
+    if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(abs))) {
+      const sbRoot = findSupabaseRoot(path8.dirname(abs), root);
+      if (sbRoot) sqlFiles.push(...migrationFiles(sbRoot));
+    }
+  }
+  const first = files[0];
+  if (!first || overrides.size === 0) return [];
+  const firstAbs = path8.resolve(root, first.filePath);
+  const config = loadConfig(path8.dirname(firstAbs), root);
+  const res = await runCheck({ cwd: root, sqlFiles, otherFiles: [], config, overrides, onlyFiles: new Set(overrides.keys()) });
+  return activeFindings(res.findings);
 }
 var DEDUPE_WINDOW_MS = 12e4;
 function claimOnce(payload, phase) {
