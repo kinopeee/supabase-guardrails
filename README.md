@@ -165,7 +165,7 @@ Without the action: `npx --yes supabase-guardrails@0 check --format github`. The
 
 If this file is broken or a setting has a value that does not exist, the hooks keep checking with the default settings and tell you. `check` stops and names the file.
 
-Exposed schemas are read from `[api] schemas` in `supabase/config.toml`. If `[api] enabled = false`, API-exposure findings drop to low, except right before `supabase db push`.
+Exposed schemas are read from `[api] schemas` in `supabase/config.toml`. If `[api] enabled = false`, API-exposure findings in your files drop to low. They stay high right before `supabase db push`, and for SQL the agent sends to a database itself (`psql -c`, the Supabase MCP tools), because that database may be your hosted project.
 
 ## How it fits with Supabase's tools
 

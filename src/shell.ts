@@ -177,10 +177,32 @@ export function effectiveCwd(command: string, cwd: string): string {
   return dirs[dirs.length - 1];
 }
 
+/** The first thing in a command that we check: a database client, the Supabase CLI, or a path into the migrations. */
+const OPERATION = /\b(?:psql|pgcli|supabase)\b|\bdb\s+query\b/;
+
+/**
+ * The directory in effect where the command starts doing something we check. For the usual
+ * `cd dir && psql ...` that is `dir`. For `psql ... && cd dir` it is the starting directory: the
+ * later move must not decide which project, or which config file, the SQL is checked against.
+ * Text inside quotes is skipped when looking for the operation (`echo "run psql" && cd dir && psql`).
+ */
+export function operationCwd(command: string, cwd: string): string {
+  const unquoted = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => " ".repeat(q.length));
+  const at = unquoted.search(OPERATION);
+  if (at < 0) return effectiveCwd(command, cwd);
+  let dir = cwd;
+  for (const m of command.matchAll(CD_STRICT)) {
+    if ((m.index ?? 0) >= at) break;
+    const target = cdTarget(m);
+    if (target !== undefined) dir = path.resolve(dir, target);
+  }
+  return dir;
+}
+
 export async function analyzeCommand(command: string, hookCwd: string, config: Config): Promise<Verdict> {
   const findings: Finding[] = [];
   const cmd = command.replace(/\\\n/g, " ");
-  const cwd = effectiveCwd(cmd, hookCwd);
+  const cwd = operationCwd(cmd, hookCwd);
 
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+reset\b/.test(cmd) && /--(linked|db-url)\b/.test(cmd)) {
     findings.push(

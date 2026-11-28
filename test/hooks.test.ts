@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runHook } from "../src/hooks";
 import { searchSupabaseRoots } from "../src/project";
-import { effectiveCwd, possibleDirs } from "../src/shell";
+import { effectiveCwd, operationCwd, possibleDirs } from "../src/shell";
 import { FIXTURES } from "./helpers";
 
 const INIT_SQL = `create table public.todos (
@@ -352,6 +352,19 @@ describe("Claude Code hooks", () => {
     // apps/api has switched the Supabase rules off for itself; the project root has not.
     expect((await runHook(bash(`cd apps/api && psql "$DATABASE_URL" -c "${sql}"`))).stdout).toBe("");
     expect(JSON.parse((await runHook(bash(`psql "$DATABASE_URL" -c "${sql}"`))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    // A move after the SQL has run does not lend it that folder's settings.
+    expect(JSON.parse((await runHook(bash(`psql "$DATABASE_URL" -c "${sql}" && cd apps/api`))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("finds the directory in effect where the checked part of a command starts", () => {
+    expect(operationCwd("cd apps/api && psql -f x.sql", "/repo")).toBe("/repo/apps/api");
+    expect(operationCwd("psql -f x.sql && cd apps/api", "/repo")).toBe("/repo");
+    expect(operationCwd("cd a && supabase db push && cd ../b", "/repo")).toBe("/repo/a");
+    // The folder name is not the operation, and neither is text inside quotes.
+    expect(operationCwd("cd supabase && psql -f seed.sql", "/repo")).toBe("/repo/supabase");
+    expect(operationCwd('echo "running psql" && cd apps/api && psql -f x.sql', "/repo")).toBe("/repo/apps/api");
+    // Nothing we check: the last directory, as before.
+    expect(operationCwd("cd apps/api && npm test", "/repo")).toBe("/repo/apps/api");
   });
 
   it("feeds medium findings back after the write (PostToolUse)", async () => {

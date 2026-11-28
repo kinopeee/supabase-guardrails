@@ -174,6 +174,17 @@ describe("init", () => {
     expect(pre[1].command).toContain("hook cursor");
   });
 
+  it("does not add its hooks twice with a custom --hook-command", () => {
+    const dir = copyFixture("good");
+    const args = ["init", "--claude", "--cursor", "--hook-command", "node ./scripts/supabase-guardrails-hook.cjs"];
+    expect(cli(args, dir).code).toBe(0);
+    const read = () => [fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"), fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")];
+    const first = read();
+    expect(first[0]).toContain("node ./scripts/supabase-guardrails-hook.cjs hook claude");
+    expect(cli(args, dir).code).toBe(0);
+    expect(read()).toEqual(first);
+  });
+
   it("knows its own hook when the agent name is quoted or left out", () => {
     for (const command of ["npx supabase-guardrails hook 'claude'", "npx --yes supabase-guardrails@0.1.0 hook", 'node "$CLAUDE_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs hook claude']) {
       const dir = copyFixture("good");

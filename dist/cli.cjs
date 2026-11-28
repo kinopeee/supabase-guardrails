@@ -5242,10 +5242,23 @@ function effectiveCwd(command, cwd) {
   const dirs = visitedDirs(command, cwd);
   return dirs[dirs.length - 1];
 }
+var OPERATION = /\b(?:psql|pgcli|supabase)\b|\bdb\s+query\b/;
+function operationCwd(command, cwd) {
+  const unquoted = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => " ".repeat(q.length));
+  const at = unquoted.search(OPERATION);
+  if (at < 0) return effectiveCwd(command, cwd);
+  let dir = cwd;
+  for (const m of command.matchAll(CD_STRICT)) {
+    if ((m.index ?? 0) >= at) break;
+    const target = cdTarget(m);
+    if (target !== void 0) dir = path6.resolve(dir, target);
+  }
+  return dir;
+}
 async function analyzeCommand(command, hookCwd, config) {
   const findings = [];
   const cmd = command.replace(/\\\n/g, " ");
-  const cwd = effectiveCwd(cmd, hookCwd);
+  const cwd = operationCwd(cmd, hookCwd);
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+reset\b/.test(cmd) && /--(linked|db-url)\b/.test(cmd)) {
     findings.push(
       commandFinding(
@@ -5521,7 +5534,7 @@ async function evaluate(action, root, payload) {
     }
     case "shell": {
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
-      const config = configFor(effectiveCwd(action.command.replace(/\\\n/g, " "), cwd), root);
+      const config = configFor(operationCwd(action.command.replace(/\\\n/g, " "), cwd), root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
@@ -5770,8 +5783,9 @@ function claudeHooksConfig(launcher) {
     }
   };
 }
-function isOurHook(h) {
+function isOurHook(h, wanted) {
   const command = String(h?.command ?? "");
+  if (wanted !== void 0 && command === wanted) return true;
   return /(?:^|[\s/"'=])supabase-guardrails(?=$|[\s/"'@])/.test(command) && /(?:^|\s)["']?hook["']?(?=\s|$)/.test(command);
 }
 function mergeCursorHooks(file, launcher) {
@@ -5782,7 +5796,7 @@ function mergeCursorHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    if (list.some(isOurHook)) continue;
+    if (list.some((h) => isOurHook(h, entries[0]?.command))) continue;
     list.push(...entries);
     changed = true;
   }
@@ -5797,7 +5811,7 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const isOurs = isOurHook;
+    const isOurs = (h) => isOurHook(h, entries[0]?.hooks?.[0]?.command);
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       for (const m of ours) {
