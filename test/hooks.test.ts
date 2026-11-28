@@ -333,6 +333,16 @@ describe("Claude Code hooks", () => {
     }
   });
 
+  it("does not lower SQL sent to a database because the local API is switched off", async () => {
+    // The SQL may reach the hosted database, and the local config.toml says nothing about that one.
+    fs.writeFileSync(path.join(project, "supabase", "config.toml"), '[api]\nenabled = false\n');
+    const sql = "alter table public.todos disable row level security;";
+    const shell = JSON.parse((await runHook(claude("PreToolUse", "Bash", { command: `psql "$DATABASE_URL" -c "${sql}"` }))).stdout);
+    expect(shell.hookSpecificOutput.permissionDecision).toBe("deny");
+    const mcp = JSON.parse((await runHook(claude("PreToolUse", "mcp__supabase__execute_sql", { project_id: "x", query: sql }))).stdout);
+    expect(mcp.hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
   it("uses the config of the folder the command enters", async () => {
     const api = path.join(project, "apps", "api");
     fs.mkdirSync(api, { recursive: true });
@@ -619,6 +629,9 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(possibleDirs("cd -- -P && python3 gen.py", "/repo")).toContain("/repo/-P");
     expect(effectiveCwd("cd -- -P && psql -f danger.sql", "/work")).toBe("/work/-P");
     expect(effectiveCwd("cd -P && psql -f danger.sql", "/work")).toBe("/work");
+    // A lone dash goes back to the previous folder, with or without the marker.
+    expect(possibleDirs("cd -- - && python3 gen.py", "/repo")).toEqual(["/repo"]);
+    expect(possibleDirs("cd - && python3 gen.py", "/repo")).toEqual(["/repo"]);
     // The same parsing decides which project `supabase db push` is checked against.
     expect(effectiveCwd("cd -- apps/web && supabase db push", "/repo")).toBe("/repo/apps/web");
   });

@@ -75,8 +75,8 @@ export async function analyzeSqlText(
 ): Promise<Finding[]> {
   if (mode.kind === "adhoc") {
     const project = supabaseProjectDir(cwd) ?? cwd;
-    // A file under `supabase/` is checked with that project's settings from config.toml (the schemas
-    // the API exposes, and whether the API is on), the same as a migration written to that project.
+    // A file under `supabase/` is checked with the schemas that project's config.toml exposes: that
+    // is the best information there is about the database the SQL will reach.
     const sbDir = path.join(project, "supabase");
     const virtual = path.join(fs.existsSync(sbDir) ? sbDir : project, "__guardrails_adhoc__.sql");
     const res = await runCheck({
@@ -88,6 +88,10 @@ export async function analyzeSqlText(
       onlyFiles: new Set([virtual]),
       adhocFiles: new Set([virtual]),
       useBaseline: false,
+      // The SQL runs against a database directly, and that may be the hosted one (`psql "$DATABASE_URL"`,
+      // MCP execute_sql). `[api] enabled = false` in the local config.toml says nothing about it, so it
+      // does not lower the findings here, the same as before `supabase db push`.
+      remoteTarget: true,
     });
     return res.findings.map((f) => ({ ...f, file: mode.label }));
   }
@@ -119,7 +123,8 @@ function cdTarget(m: RegExpMatchArray): string | undefined {
   const target = m[2].replace(/^["']|["']$/g, "");
   // `cd -`, and a flag with nothing after it (`cd -P` alone goes home), name no directory.
   // After `--` the word is a directory whatever it looks like: `cd -- -P` enters a folder called -P.
-  if (!m[1] && /^(?:-[LPe@]*|--)$/.test(target)) return undefined;
+  // A lone dash is the exception: `cd -- -` still goes back to the previous folder.
+  if (target === "-" || (!m[1] && /^(?:-[LPe@]*|--)$/.test(target))) return undefined;
   return target.startsWith("~") || target.includes("$") ? undefined : target;
 }
 

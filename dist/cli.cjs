@@ -5178,7 +5178,11 @@ async function analyzeSqlText(sql, cwd, config, mode) {
       overrides: /* @__PURE__ */ new Map([[virtual2, sql]]),
       onlyFiles: /* @__PURE__ */ new Set([virtual2]),
       adhocFiles: /* @__PURE__ */ new Set([virtual2]),
-      useBaseline: false
+      useBaseline: false,
+      // The SQL runs against a database directly, and that may be the hosted one (`psql "$DATABASE_URL"`,
+      // MCP execute_sql). `[api] enabled = false` in the local config.toml says nothing about it, so it
+      // does not lower the findings here, the same as before `supabase db push`.
+      remoteTarget: true
     });
     return res2.findings.map((f) => ({ ...f, file: mode.label }));
   }
@@ -5200,7 +5204,7 @@ var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"
 var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 function cdTarget(m) {
   const target = m[2].replace(/^["']|["']$/g, "");
-  if (!m[1] && /^(?:-[LPe@]*|--)$/.test(target)) return void 0;
+  if (target === "-" || !m[1] && /^(?:-[LPe@]*|--)$/.test(target)) return void 0;
   return target.startsWith("~") || target.includes("$") ? void 0 : target;
 }
 function visitedDirs(command, cwd) {
