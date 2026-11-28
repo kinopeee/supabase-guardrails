@@ -526,7 +526,19 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     const dirs = possibleDirs("(cd apps/a && pwd); cd apps/b && python3 setup.py", "/repo");
     expect(dirs).toContain("/repo/apps/a");
     expect(dirs).toContain("/repo/apps/b");
-    expect(possibleDirs("git -C apps/a pull && cd apps/b", "/repo")).toEqual(["/repo", "/repo/apps/a", "/repo/apps/b"]);
+    expect(possibleDirs("git -C apps/a pull && cd apps/b", "/repo")).toContain("/repo/apps/b");
+    expect(possibleDirs("cd ../workspace; (cd tools && pwd); cd app", "/repo")).toContain("/workspace/app");
+    expect(possibleDirs(Array(20).fill("cd a").join(" && "), "/repo").length).toBeLessThanOrEqual(64);
+  });
+
+  it("does not report an env file that was already next to a supabase folder the command created", async () => {
+    const env = fs.readFileSync(path.join(FIXTURES, "bad", ".env.local"), "utf8");
+    const serviceLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY"))!.replace(/ #.*/, "");
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.writeFileSync(path.join(app, ".env.local"), `${serviceLine}\n`);
+    const out = await bashThenPost("mkdir -p apps/web/supabase/migrations", () => fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true }));
+    expect(out).toBeUndefined();
   });
 
   it("does not report old problems as new when a migration is renamed", async () => {

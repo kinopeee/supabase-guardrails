@@ -220,7 +220,7 @@ interface ShellSnapshot {
   known: KnownFinding[];
 }
 
-function watchedFiles(dirs: string[]): Record<string, FileState> {
+function watchedFiles(dirs: string[], migrationsOnly = false): Record<string, FileState> {
   const out: Record<string, FileState> = {};
   for (const dir of dirs) {
     let names: string[] = [];
@@ -229,7 +229,8 @@ function watchedFiles(dirs: string[]): Record<string, FileState> {
     } catch {
       // The folder may be gone after the command.
     }
-    const files = [...names.filter((n) => isEnvFile(n)).map((n) => path.join(dir, n)), ...migrationFiles(dir)];
+    const envs = migrationsOnly ? [] : names.filter((n) => isEnvFile(n)).map((n) => path.join(dir, n));
+    const files = [...envs, ...migrationFiles(dir)];
     for (const f of files) {
       try {
         const st = fs.statSync(f);
@@ -315,7 +316,10 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const before = takeShellSnapshot(payload);
       if (!before) return undefined;
       // Search again for nested supabase folders: the command may have created one without a cd.
-      const after = watchedFiles([...new Set([...before.dirs, ...nestedSupabaseRoots(before.root)])]);
+      // Only its migrations count as new: env files next to it were not recorded before the command,
+      // so we cannot tell whether the command changed them.
+      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
       // Changed, new and deleted files: deleting the migration that enabled RLS opens the table too.
       const changed = [...new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
@@ -349,11 +353,13 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
           continue;
         }
         const ranks = gone.get(findingKey(f)) ?? [];
-        // Prefer an old finding that was at least as severe; otherwise this one got worse while moving.
+        // Use the least severe old finding that was at least as severe, so a more severe one stays
+        // available for a later match; with none, this finding got worse while moving.
+        ranks.sort((a, b) => a - b);
         const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
         if (i >= 0) ranks.splice(i, 1);
         else {
-          if (ranks.length > 0) ranks.pop();
+          if (ranks.length > 0) ranks.shift();
           fresh.push(f);
         }
       }

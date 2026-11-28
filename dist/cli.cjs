@@ -5160,16 +5160,15 @@ function visitedDirs(command, cwd) {
   }
   return dirs;
 }
-function possibleDirs(command, cwd) {
+function possibleDirs(command, cwd, max = 64) {
   const dirs = /* @__PURE__ */ new Set([cwd]);
-  let dir = cwd;
   for (const m of command.matchAll(CD_LOOSE)) {
     const target = cdTarget(m[2]);
     if (target === void 0) continue;
-    dirs.add(path6.resolve(cwd, target));
-    const next = path6.resolve(dir, target);
-    dirs.add(next);
-    if (m[1]) dir = next;
+    for (const from of [...dirs]) {
+      if (dirs.size >= max) break;
+      dirs.add(path6.resolve(from, target));
+    }
   }
   return [...dirs];
 }
@@ -5373,7 +5372,7 @@ var MAX_HASHED_BYTES = 512 * 1024;
 function findingKey(f) {
   return `${f.ruleId}\0${f.message}`;
 }
-function watchedFiles(dirs) {
+function watchedFiles(dirs, migrationsOnly = false) {
   const out = {};
   for (const dir of dirs) {
     let names = [];
@@ -5381,7 +5380,8 @@ function watchedFiles(dirs) {
       names = fs6.readdirSync(dir);
     } catch {
     }
-    const files = [...names.filter((n) => isEnvFile(n)).map((n) => path7.join(dir, n)), ...migrationFiles(dir)];
+    const envs = migrationsOnly ? [] : names.filter((n) => isEnvFile(n)).map((n) => path7.join(dir, n));
+    const files = [...envs, ...migrationFiles(dir)];
     for (const f of files) {
       try {
         const st = fs6.statSync(f);
@@ -5455,7 +5455,8 @@ async function evaluate(action, root, payload) {
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return void 0;
-      const after = watchedFiles([.../* @__PURE__ */ new Set([...before.dirs, ...nestedSupabaseRoots(before.root)])]);
+      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
       const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
         const now2 = after[f];
@@ -5481,10 +5482,11 @@ async function evaluate(action, root, payload) {
           continue;
         }
         const ranks = gone.get(findingKey(f)) ?? [];
+        ranks.sort((a, b) => a - b);
         const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
         if (i >= 0) ranks.splice(i, 1);
         else {
-          if (ranks.length > 0) ranks.pop();
+          if (ranks.length > 0) ranks.shift();
           fresh.push(f);
         }
       }

@@ -110,20 +110,18 @@ export function visitedDirs(command: string, cwd: string): string[] {
 /**
  * Directories a command may work in, for deciding what to watch. It also follows forms whose effect
  * is temporary (subshells, pushd/popd, `git -C`). We do not parse the shell, so we cannot tell when
- * such a move ends: each target is resolved both from the starting directory and from the previous
- * target, and both are returned. Watching a folder too many is harmless.
+ * such a move ends: each target is resolved from every directory seen so far, and all results are
+ * returned. Watching a folder too many is harmless.
  */
-export function possibleDirs(command: string, cwd: string): string[] {
+export function possibleDirs(command: string, cwd: string, max = 64): string[] {
   const dirs = new Set([cwd]);
-  let dir = cwd;
   for (const m of command.matchAll(CD_LOOSE)) {
     const target = cdTarget(m[2]);
     if (target === undefined) continue;
-    dirs.add(path.resolve(cwd, target));
-    const next = path.resolve(dir, target);
-    dirs.add(next);
-    // `git -C` does not move the shell.
-    if (m[1]) dir = next;
+    for (const from of [...dirs]) {
+      if (dirs.size >= max) break;
+      dirs.add(path.resolve(from, target));
+    }
   }
   return [...dirs];
 }
