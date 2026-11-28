@@ -1,7 +1,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(38);
+select plan(39);
 
 -- Only fixture setup runs as postgres. Every access assertion uses an API role.
 insert into auth.users (id, raw_user_meta_data) values
@@ -66,6 +66,11 @@ select throws_ok(
 );
 
 -- Posts/comments are intentionally public. Their writes must still be owner-only.
+select lives_ok(
+  $$insert into public.posts (author_id, title) values (auth.uid(), 'Alice created post')$$,
+  'Alice can create her own post'
+);
+delete from public.posts where author_id = auth.uid() and title = 'Alice created post';
 select is((select count(*) from public.posts where title = 'Bob post'), 1::bigint,
   'Alice can read Bob public post');
 with changed as (
