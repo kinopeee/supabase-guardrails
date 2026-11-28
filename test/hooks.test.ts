@@ -531,6 +531,12 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(possibleDirs(Array(20).fill("cd a").join(" && "), "/repo").length).toBeLessThanOrEqual(64);
   });
 
+  it("reads the target of cd with flags or the end-of-options marker", () => {
+    expect(possibleDirs("cd -- /workspace/app && python3 gen.py", "/repo")).toContain("/workspace/app");
+    expect(possibleDirs("cd -P apps/web && python3 gen.py", "/repo")).toContain("/repo/apps/web");
+    expect(possibleDirs("cd -- /workspace/app", "/repo")).not.toContain("/repo/--");
+  });
+
   it("always watches a directory named in the command, however many subshells came before it", () => {
     const subshells = ["a", "b", "c", "d", "e", "f", "g", "h"].map((n) => `(cd apps/${n} && npm test)`).join("; ");
     expect(possibleDirs(`${subshells}; cd apps/web && python3 setup.py`, "/repo")).toContain("/repo/apps/web");

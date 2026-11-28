@@ -5143,8 +5143,9 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-var CD_STRICT = /(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g;
-var CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
+var CD_FLAGS = String.raw`(?:-[LPe@]+\s+)*(?:--\s+)?`;
+var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
+var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 function cdTarget(raw) {
   const target = raw.replace(/^["']|["']$/g, "");
   return target === "-" || target.startsWith("~") || target.includes("$") ? void 0 : target;
@@ -5161,7 +5162,7 @@ function visitedDirs(command, cwd) {
   return dirs;
 }
 function possibleDirs(command, cwd, max = 64) {
-  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[2])).filter((t) => t !== void 0);
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t) => t !== void 0);
   const dirs = /* @__PURE__ */ new Set([cwd]);
   let chain = cwd;
   for (const target of targets) {
@@ -5493,10 +5494,7 @@ async function evaluate(action, root, payload) {
         ranks.sort((a, b) => a - b);
         const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
         if (i >= 0) ranks.splice(i, 1);
-        else {
-          if (ranks.length > 0) ranks.shift();
-          fresh.push(f);
-        }
+        else fresh.push(f);
       }
       const findings = fresh.filter((f) => f.severity !== "low");
       const files = [...new Set(findings.map((f) => f.file))];

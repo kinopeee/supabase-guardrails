@@ -85,9 +85,11 @@ export async function analyzeSqlText(
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
 
-const CD_STRICT = /(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+/** `cd -P dir` and `cd -- dir`: flags and the end-of-options marker come before the target. */
+const CD_FLAGS = String.raw`(?:-[LPe@]+\s+)*(?:--\s+)?`;
+const CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 /** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
-const CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
+const CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 
 function cdTarget(raw: string): string | undefined {
   const target = raw.replace(/^["']|["']$/g, "");
@@ -114,7 +116,7 @@ export function visitedDirs(command: string, cwd: string): string[] {
  * returned. Watching a folder too many is harmless.
  */
 export function possibleDirs(command: string, cwd: string, max = 64): string[] {
-  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[2])).filter((t): t is string => t !== undefined);
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t): t is string => t !== undefined);
   // First the two likely readings of every target: from the start, and as a plain chain of moves.
   // They are few, so no target named in the command is ever left out.
   const dirs = new Set([cwd]);

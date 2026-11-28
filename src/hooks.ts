@@ -354,14 +354,12 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
         }
         const ranks = gone.get(findingKey(f)) ?? [];
         // Use the least severe old finding that was at least as severe, so a more severe one stays
-        // available for a later match; with none, this finding got worse while moving.
+        // available for a later match. With none, this finding is new or got worse while moving; the
+        // less severe old ones are left for other findings, so the result does not depend on the order.
         ranks.sort((a, b) => a - b);
         const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
         if (i >= 0) ranks.splice(i, 1);
-        else {
-          if (ranks.length > 0) ranks.shift();
-          fresh.push(f);
-        }
+        else fresh.push(f);
       }
       const findings = fresh.filter((f) => f.severity !== "low");
       const files = [...new Set(findings.map((f) => f.file))];
