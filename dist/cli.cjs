@@ -5377,9 +5377,10 @@ function render(dialect, event, outcome) {
     };
   }
   if (dialect === "devin") {
-    const reason = outcome.decision === "ask" ? `${agentMessage}
+    const base = outcome.decision === "ask" ? formatAgentMessage(outcome.findings, { action: "blocked", target: outcome.target, what: outcome.what }) : agentMessage;
+    const reason = outcome.decision === "ask" ? `${base}
 
-Devin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : agentMessage;
+Devin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : base;
     return {
       stdout: JSON.stringify({ decision: "block", reason }),
       exitCode: 0,

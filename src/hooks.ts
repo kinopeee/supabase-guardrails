@@ -251,7 +251,8 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
   if (dialect === "devin") {
     // Devin's documented PreToolUse output has no "ask" decision. Treat it as a block so a
     // migration deletion cannot slip through when the prompt-confirmation semantics are absent.
-    const reason = outcome.decision === "ask" ? `${agentMessage}\n\nDevin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : agentMessage;
+    const base = outcome.decision === "ask" ? formatAgentMessage(outcome.findings, { action: "blocked", target: outcome.target, what: outcome.what }) : agentMessage;
+    const reason = outcome.decision === "ask" ? `${base}\n\nDevin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : base;
     return {
       stdout: JSON.stringify({ decision: "block", reason }),
       exitCode: 0,

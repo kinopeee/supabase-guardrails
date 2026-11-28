@@ -145,6 +145,8 @@ The original implementation did not block those payloads because it recognized o
 | `write` of a migration creating a public table without RLS | `decision: "block"`, with the RLS fix in `reason` | 230 ms |
 | `exec` of `psql "$DATABASE_URL" -c "delete from public.profiles"` | `decision: "block"` | 70 ms |
 
-A separate live probe in the same cloud session confirmed that Devin enforces a hook denial. The probe used the Claude-compatible `permissionDecision: "deny"` form; the shipped Devin dialect uses Devin's documented top-level `decision: "block"` form. The exact end-to-end behavior of the `.devin-plugin` packaging in Devin cloud still needs a live plugin-install test.
+A separate live probe in the same cloud session confirmed that Devin enforces a hook denial. The probe used the Claude-compatible `permissionDecision: "deny"` form; the shipped Devin dialect uses Devin's documented top-level `decision: "block"` form.
+
+The `.devin-plugin` packaging was also installed as a personal plugin and tested in a fresh cloud session. The hook did fire, but the first version exited with `node: command not found`: Devin hook shells use a minimal `PATH` (`/usr/local/bin`, `/usr/bin` and similar), while Node.js was installed under `/opt/hostedtoolcache/node/...` and `~/.nvm/versions/node/...`. The hook environment did set both `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` to the uploaded plugin cache. The final launcher probes those Node.js locations; the exact plugin command was replayed with that restricted `PATH` and blocked the captured RLS-less migration payload.
 
 Devin does not document an `ask` decision for `PreToolUse` output. `hook devin` therefore blocks the small number of actions that are `ask` in Claude Code, such as deleting an existing migration, and tells the agent to stop and ask the user.
