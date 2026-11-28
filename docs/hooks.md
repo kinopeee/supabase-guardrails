@@ -71,17 +71,21 @@ A hook gives the same answer for the same input, every time. A model does not, h
 | What happens | How strict | Examples |
 | --- | --- | --- |
 | Stopped before it happens | Every time the hook runs. The agent's judgement is not involved. | File writes and edits, SQL inside a command, `supabase db reset --linked`, Supabase MCP calls |
-| Found after it happened | Every time the hook runs and has a record from before the command. Fixing it is up to the agent. | A migration or env file changed by `sed -i` or a script (Claude Code only) |
+| Found after it happened | Every time the hook runs and has a record from before the command, for changes already on disk when it runs. Fixing it is up to the agent. | A migration or env file changed by `sed -i` or a script (Claude Code only) |
 | Not seen | Never found by the hooks. | See the list below |
 
-"Every time the hook runs" has one exception, on purpose: the hooks [fail open](#speed-and-failure-behavior). If the checker crashes, or the record from before a command is missing or could not be written, the action is allowed and nothing is reported.
+"Every time the hook runs" has one exception, on purpose: the hooks [fail open](#speed-and-failure-behavior). What you see depends on what went wrong:
+
+- **The checker crashes.** The action is allowed. Claude Code shows the error as a system message. Cursor only gets the error on stderr.
+- **The record from before a command cannot be written.** The command runs, a message is written to stderr, and the check after the command is skipped.
+- **The record is missing.** The check after the command is skipped and nothing is reported.
 
 The hooks do not see:
 
-- a file that a background command changes after it has started;
+- a file that a background command changes after the hook has run;
 - SQL that a script sends to the database itself, for example a Node script that uses a Postgres client;
 - changes made in the Supabase dashboard, or anything else that is not in your files;
-- a `supabase` folder more than three folders below the project root, unless the shell is already in that project or the command enters it with `cd`.
+- a `supabase` folder more than three folders below the project root, unless the shell is already in that project or the command names it with `cd`, `pushd` or `git -C`.
 
 Because these gaps are known, they can be covered elsewhere. Run `supabase-guardrails check` in CI (see [ci.md](ci.md)) to catch files the hooks missed, and use Supabase's Security Advisor for the real database.
 

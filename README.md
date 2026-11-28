@@ -192,7 +192,7 @@ What this project adds:
 
 The hooks are a fast first check, not the only one. They do not see:
 
-- a file that a background shell command changes after it has started;
+- a file that a background shell command changes after the hook has run;
 - a file changed by a shell command in Cursor (Claude Code checks these after the command);
 - SQL that a script sends to the database itself;
 - changes made in the Supabase dashboard.
