@@ -11,22 +11,40 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      # One failing version must not cancel the others: that hid a failing test before.
-      fail-fast: false
-      matrix:
-        node: [20, 22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - name: dist/ matches the sources
         run: npm run check:dist
+
+  runtime:
+    name: Runtime smoke (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      # One failing version must not cancel the others: that hid a failing test before.
+      fail-fast: false
+      matrix:
+        node: [18, 20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node dist/cli.cjs --version
+      - run: node dist/cli.cjs check test/fixtures/good
+      - name: Devin hook blocks an unsafe migration write
+        shell: bash
+        run: |
+          payload='{"hook_event_name":"PreToolUse","tool_name":"write","tool_input":{"file_path":"'"$GITHUB_WORKSPACE"'/test/fixtures/good/supabase/migrations/20240101000000_todos.sql","content":"create table public.ci_hook_test (id bigint primary key);"},"tool_use_id":"ci","session_id":"ci"}'
+          out=$(printf '%s' "$payload" | node dist/cli.cjs hook devin)
+          echo "$out"
+          grep -q '"decision":"block"' <<<"$out"
 
   # The test runner needs Node 20+, but the bundled CLI supports Node 18 (see "engines").
   node18:

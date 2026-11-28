@@ -1,6 +1,10 @@
 # Working on supabase-guardrails
 
-- `src/` is TypeScript. `dist/cli.cjs` is a committed esbuild bundle, so the Cursor/Claude plugins and the GitHub Action run without an install step. After changing `src/`, run `npm run build` and commit `dist/` too. CI fails if it is stale (`npm run check:dist`).
+## Repository development
+
+These instructions apply only when changing the supabase-guardrails repository itself:
+
+- `src/` is TypeScript. `dist/cli.cjs` is a committed esbuild bundle, so the agent plugins and the GitHub Action run without an install step. After changing `src/`, run `npm run build` and commit `dist/` too. CI fails if it is stale (`npm run check:dist`).
 - Before committing, run `npm run typecheck && npm test`.
 - Rules live in `src/rules/catalog.ts` (ID, severity, why, details), with examples in `src/rules/examples.ts`. `docs/rules.md` is generated: run `npm run docs` after changing either.
 - Each finding needs a one-sentence `why` a beginner understands and a `fix` that can be pasted as-is.

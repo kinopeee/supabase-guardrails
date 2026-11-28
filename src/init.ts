@@ -58,6 +58,29 @@ export function claudeHooksConfig(launcher: string): any {
   };
 }
 
+export function devinNodeLauncher(script: string): string {
+  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node "$HOME/.nvm/versions/node"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
+  return `${nodeBin}; [ -n "$NODE_BIN" ] && "$NODE_BIN" ${script}`;
+}
+
+export function devinPluginLauncher(): string {
+  return devinNodeLauncher('"\${PLUGIN_ROOT}/dist/cli.cjs"');
+}
+
+export function devinNpxLauncher(args: string): string {
+  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node "$HOME/.nvm/versions/node"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
+  return `${nodeBin}; [ -n "$NODE_BIN" ] && "$(dirname "$NODE_BIN")/npx" ${args}`;
+}
+
+export function devinHooksConfig(launcher: string): any {
+  const command = `${launcher} hook devin`;
+  const entry = (matcher: string) => ({ matcher, hooks: [{ type: "command", command, timeout: 15 }] });
+  return {
+    PreToolUse: [entry("^(write|edit|MultiEdit|apply_patch|exec|mcp__.*(execute_sql|apply_migration))$")],
+    PostToolUse: [entry("^(write|edit|MultiEdit|apply_patch)$")],
+  };
+}
+
 function mergeCursorHooks(file: string, launcher: string): boolean {
   const current = readJson(file);
   const wanted = cursorHooksConfig(launcher);
@@ -109,6 +132,21 @@ function mergeClaudeHooks(file: string, launcher: string): boolean {
   return changed;
 }
 
+function mergeDevinHooks(file: string, launcher: string): boolean {
+  const current = readJson(file);
+  const wanted = devinHooksConfig(launcher);
+  let changed = false;
+  for (const [event, entries] of Object.entries<any[]>(wanted)) {
+    const list: any[] = (current[event] ??= []);
+    const present = list.some((m) => (m.hooks ?? []).some((h: any) => String(h.command ?? "").includes("supabase-guardrails")));
+    if (present) continue;
+    list.push(...entries);
+    changed = true;
+  }
+  if (changed) writeJson(file, current);
+  return changed;
+}
+
 function upsertBlock(file: string, block: string): "created" | "updated" | "unchanged" {
   const wrapped = `${START}\n${block.trim()}\n${END}\n`;
   if (!fs.existsSync(file)) {
@@ -125,7 +163,7 @@ function upsertBlock(file: string, block: string): "created" | "updated" | "unch
 }
 
 export function runInit(cwd: string, flags: Record<string, string | boolean>): number {
-  const chosen = ["cursor", "claude", "rules", "ci"].filter((k) => flags[k]);
+  const chosen = ["cursor", "claude", "devin", "rules", "ci"].filter((k) => flags[k]);
   const all = chosen.length === 0;
   const want = (k: string): boolean => all || chosen.includes(k);
   const launcher = hookLauncher(cwd, typeof flags["hook-command"] === "string" ? flags["hook-command"] : undefined);
@@ -146,6 +184,15 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
     // Claude Code may run hooks from a subdirectory; CLAUDE_PROJECT_DIR is set by Claude Code and by Cursor.
     const claudeLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
     if (mergeClaudeHooks(path.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
+  }
+  if (want("devin")) {
+    // Devin sets DEVIN_PROJECT_DIR for command hooks.
+    const devinLauncher = launcher.startsWith("node node_modules/")
+      ? devinNodeLauncher('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs')
+      : launcher.startsWith("npx ")
+        ? devinNpxLauncher(launcher.slice(4))
+        : launcher;
+    if (mergeDevinHooks(path.join(cwd, ".devin", "hooks.v1.json"), devinLauncher)) done.push(".devin/hooks.v1.json (agent hooks)");
   }
   if (want("rules")) {
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {

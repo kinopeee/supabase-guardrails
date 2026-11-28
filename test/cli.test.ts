@@ -90,6 +90,8 @@ describe("init", () => {
     fs.mkdirSync(path.join(dir, ".cursor"));
     fs.writeFileSync(path.join(dir, ".cursor", "hooks.json"), JSON.stringify({ version: 1, hooks: { stop: [{ command: "./notify.sh" }] } }));
     fs.writeFileSync(path.join(dir, "AGENTS.md"), "# My app\n\nUse pnpm.\n");
+    fs.mkdirSync(path.join(dir, "node_modules", "supabase-guardrails", "dist"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "node_modules", "supabase-guardrails", "dist", "cli.cjs"), "// test\n");
 
     expect(cli(["init"], dir).code).toBe(0);
     expect(cli(["init"], dir).code).toBe(0);
@@ -107,11 +109,29 @@ describe("init", () => {
     expect(claude.hooks.PostToolUseFailure).toHaveLength(1);
     expect(claude.hooks.PostToolUseFailure[0].matcher).toBe("Bash");
 
+    const devin = JSON.parse(fs.readFileSync(path.join(dir, ".devin", "hooks.v1.json"), "utf8"));
+    expect(devin.PreToolUse).toHaveLength(1);
+    expect(devin.PreToolUse[0].matcher).toContain("exec");
+    expect(devin.PreToolUse[0].matcher).toContain("apply_patch");
+    expect(devin.PreToolUse[0].hooks[0].command).toContain("hook devin");
+    expect(devin.PreToolUse[0].hooks[0].command).toContain("NODE_BIN");
+    expect(devin.PreToolUse[0].hooks[0].command).toContain('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs');
+
     const agents = fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8");
     expect(agents.startsWith("# My app")).toBe(true);
     expect(agents.match(/supabase-guardrails:start/g)).toHaveLength(1);
     expect(fs.existsSync(path.join(dir, ".cursor", "rules", "supabase-db-safety.mdc"))).toBe(true);
     expect(fs.existsSync(path.join(dir, ".github", "workflows", "supabase-guardrails.yml"))).toBe(true);
+  });
+
+  it("uses a Node-aware npx launcher for Devin without a local install", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--devin"], dir).code).toBe(0);
+    const devin = JSON.parse(fs.readFileSync(path.join(dir, ".devin", "hooks.v1.json"), "utf8"));
+    const command = devin.PreToolUse[0].hooks[0].command;
+    expect(command).toContain('$(dirname "$NODE_BIN")/npx');
+    expect(command).toContain("supabase-guardrails@");
+    expect(command).toContain("hook devin");
   });
 
   it("upgrades the PostToolUse matcher written by an older version, but not an edited one", () => {

@@ -5,16 +5,19 @@ import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
+import { parseApplyPatch, type PatchedFile } from "./patch";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
 import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
-export type Dialect = "cursor" | "claude";
+export type Dialect = "cursor" | "claude" | "devin";
 
 type Action =
   | { kind: "write"; filePath: string; content: string }
   | { kind: "postwrite"; filePath: string }
+  | { kind: "patchwrite"; files: PatchedFile[] }
+  | { kind: "patchpost"; files: PatchedFile[] }
   | { kind: "shell"; command: string; cwd?: string }
   | { kind: "postshell" }
   | { kind: "sql"; tool: string; sql: string; migrationName?: string }
@@ -40,6 +43,7 @@ export interface HookResult {
 const CURSOR_PRE_EVENTS = new Set(["preToolUse", "beforeShellExecution", "beforeMCPExecution"]);
 
 export function detectDialect(payload: any, hint?: string): Dialect {
+  if (hint === "devin") return "devin";
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
@@ -75,6 +79,8 @@ function sqlToolName(name: string): "execute_sql" | "apply_migration" | undefine
   return m ? (m[1] as "execute_sql" | "apply_migration") : undefined;
 }
 
+
+
 function normalize(payload: any, dialect: Dialect, root: string): Action {
   const event: string = payload.hook_event_name ?? "";
   const tool: string = payload.tool_name ?? "";
@@ -90,7 +96,17 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   if (event === "afterFileEdit") return { kind: "none" };
 
   const filePath: string | undefined = input.file_path ?? input.path ?? input.target_file;
-  if (/^(Write|Edit|MultiEdit|StrReplace)$/.test(tool) && filePath) {
+  const normalizedTool = tool.toLowerCase();
+  if (normalizedTool === "apply_patch") {
+    const patch = typeof payload.tool_input === "string" && payload.tool_input.trimStart().startsWith("*** Begin Patch")
+      ? payload.tool_input
+      : typeof input.patch === "string" ? input.patch : typeof input.diff === "string" ? input.diff : typeof input.input === "string" ? input.input : typeof input.content === "string" ? input.content : undefined;
+    if (!patch) return { kind: "none" };
+    const files = parseApplyPatch(patch, root).filter((f) => isCheckable(f.filePath));
+    if (files.length === 0) return { kind: "none" };
+    return isPost ? { kind: "patchpost", files } : { kind: "patchwrite", files };
+  }
+  if (["write", "edit", "multiedit", "multi_edit", "strreplace"].includes(normalizedTool) && filePath) {
     if (isPost) return { kind: "postwrite", filePath };
     if (typeof input.content === "string") return { kind: "write", filePath, content: input.content };
     const abs = path.resolve(root, filePath);
@@ -105,10 +121,13 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
     return next === undefined ? { kind: "none" } : { kind: "write", filePath, content: next };
   }
   if (tool === "Bash" || tool === "Shell") {
-    if (isPost) return { kind: "postshell" };
+    if (isPost && dialect === "claude") return { kind: "postshell" };
     if (typeof input.command === "string") {
       return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || undefined };
     }
+  }
+  if ((normalizedTool === "bash" || normalizedTool === "shell" || normalizedTool === "exec") && !isPost && typeof input.command === "string") {
+    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || input.workdir || undefined };
   }
   const t = sqlToolName(tool);
   if (t && !isPost && typeof input.query === "string") return { kind: "sql", tool: t, sql: input.query, migrationName: input.name };
@@ -122,7 +141,7 @@ function projectRoot(payload: any, filePath?: string): string {
     const match = roots.filter((r) => filePath.startsWith(r.endsWith(path.sep) ? r : r + path.sep)).sort((a, b) => b.length - a.length)[0];
     if (match) return match;
   }
-  return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
+  return roots[0] || process.env.DEVIN_PROJECT_DIR || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
 }
 
 function isCheckable(file: string): boolean {
@@ -285,7 +304,7 @@ function takeShellSnapshot(payload: any): ShellSnapshot | undefined {
   }
 }
 
-async function evaluate(action: Action, root: string, payload: any): Promise<HookOutcome | undefined> {
+async function evaluate(action: Action, root: string, payload: any, dialect: Dialect): Promise<HookOutcome | undefined> {
   switch (action.kind) {
     case "write": {
       const abs = path.resolve(root, action.filePath);
@@ -293,7 +312,8 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const config = loadConfig(path.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      const tool = String(payload.tool_name ?? "").toLowerCase();
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path.relative(root, abs)), what: tool === "write" ? "write" : "edit" };
     }
     case "postwrite": {
       const abs = path.resolve(root, action.filePath);
@@ -301,13 +321,41 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const findings = (await checkFile(abs, root, undefined)).filter((f) => f.severity !== "low");
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write" };
     }
+    case "patchwrite": {
+      const targets = action.files.map((file) => toPosix(path.relative(root, path.resolve(root, file.filePath))));
+      const groups = new Map<string, { config: Config; files: PatchedFile[] }>();
+      for (const file of action.files) {
+        const abs = path.resolve(root, file.filePath);
+        const config = loadConfig(path.dirname(abs), root);
+        const key = JSON.stringify(config);
+        const group = groups.get(key) ?? { config, files: [] };
+        group.files.push(file);
+        groups.set(key, group);
+      }
+      const findings: Finding[] = [];
+      for (const group of groups.values()) {
+        findings.push(...(await checkPatchFiles(group.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[group.config.failOn] || f.ignoreProblem));
+      }
+      return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target: targets.join(", "), what: "edit" };
+    }
+    case "patchpost": {
+      const findings: Finding[] = [];
+      const targets: string[] = [];
+      for (const file of action.files) {
+        const abs = path.resolve(root, file.filePath);
+        if (!fs.existsSync(abs)) continue;
+        findings.push(...(await checkFile(abs, root, undefined)).filter((f) => f.severity !== "low"));
+        targets.push(toPosix(path.relative(root, abs)));
+      }
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: targets.join(", "), what: "write" };
+    }
     case "shell": {
       // Claude Code reports the shell's current directory as the payload's top-level cwd.
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path.isAbsolute(d)) ?? root;
       const config = configFor(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
-      if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
+      if (dialect === "claude" && verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
       }
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
@@ -384,6 +432,26 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
   }
 }
 
+async function checkPatchFiles(files: PatchedFile[], root: string): Promise<Finding[]> {
+  const overrides = new Map<string, string>();
+  const sqlFiles: string[] = [];
+  for (const file of files) {
+    if (file.content === undefined) continue;
+    const abs = path.resolve(root, file.filePath);
+    overrides.set(abs, file.content);
+    if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(abs))) {
+      const sbRoot = findSupabaseRoot(path.dirname(abs), root);
+      if (sbRoot) sqlFiles.push(...migrationFiles(sbRoot));
+    }
+  }
+  const first = files[0];
+  if (!first || overrides.size === 0) return [];
+  const firstAbs = path.resolve(root, first.filePath);
+  const config = loadConfig(path.dirname(firstAbs), root);
+  const res = await runCheck({ cwd: root, sqlFiles, otherFiles: [], config, overrides, onlyFiles: new Set(overrides.keys()) });
+  return activeFindings(res.findings);
+}
+
 /** Two configs (e.g. .cursor/hooks.json and .claude/settings.json) can run us for the same tool call. */
 const DEDUPE_WINDOW_MS = 120_000;
 
@@ -450,6 +518,23 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
       decision: permission,
     };
   }
+  if (dialect === "devin") {
+    if (outcome.decision === "ask") {
+      // Devin has no confirmation decision. Medium findings must not block, so approve the call
+      // and put the warning where the agent can see it.
+      const reason = `${agentMessage}\n\nDevin cannot ask for confirmation from a PreToolUse hook. If the user did not explicitly request this exact action, stop and tell them what happened.`;
+      return {
+        stdout: JSON.stringify({ decision: "approve", reason }),
+        exitCode: 0,
+        decision: outcome.decision,
+      };
+    }
+    return {
+      stdout: JSON.stringify({ decision: "block", reason: agentMessage }),
+      exitCode: 0,
+      decision: outcome.decision,
+    };
+  }
   return {
     stdout: JSON.stringify({
       hookSpecificOutput: {
@@ -502,7 +587,7 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
     if (action.kind === "none" || !claimOnce(payload, phase)) {
       return render(dialect, event, undefined);
     }
-    const outcome = await evaluate(action, root, payload);
+    const outcome = await evaluate(action, root, payload, dialect);
     const result = render(dialect, event, outcome);
     log(opts.logFile, {
       dialect,

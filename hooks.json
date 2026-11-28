@@ -1,0 +1,26 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^(write|edit|MultiEdit|apply_patch|exec|mcp__.*(execute_sql|apply_migration))$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "NODE_BIN=\"$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node \"$HOME/.nvm/versions/node\"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)\"; [ -n \"$NODE_BIN\" ] && \"$NODE_BIN\" \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
+          "timeout": 15
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "^(write|edit|MultiEdit|apply_patch)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "NODE_BIN=\"$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node \"$HOME/.nvm/versions/node\"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)\"; [ -n \"$NODE_BIN\" ] && \"$NODE_BIN\" \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
+          "timeout": 15
+        }
+      ]
+    }
+  ]
+}
