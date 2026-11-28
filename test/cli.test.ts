@@ -71,6 +71,17 @@ describe("CLI (bundled dist/cli.cjs)", () => {
     expect(r.stderr).toMatch(/supabase-guardrails\.json could not be read/);
   });
 
+  it("stops on a setting that would otherwise turn failing off", () => {
+    // With "never" or a mistyped rule level nothing would rank as failing, and the bad fixture would pass.
+    for (const config of [{ failOn: "never" }, { rules: { rls_disabled_in_public: "hihg" } }, []]) {
+      const dir = copyFixture("bad");
+      fs.writeFileSync(path.join(dir, "supabase-guardrails.json"), JSON.stringify(config));
+      const r = cli(["check"], dir);
+      expect(r.code).toBe(2);
+      expect(r.stderr).toMatch(/supabase-guardrails\.json/);
+    }
+  });
+
   it("explains a rule", () => {
     const r = cli(["explain", "rls_disabled_in_public"], os.tmpdir());
     expect(r.code).toBe(0);
@@ -161,6 +172,18 @@ describe("init", () => {
     const pre = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse;
     expect(pre).toHaveLength(2);
     expect(pre[1].command).toContain("hook cursor");
+  });
+
+  it("knows its own hook when the agent name is quoted or left out", () => {
+    for (const command of ["npx supabase-guardrails hook 'claude'", "npx --yes supabase-guardrails@0.1.0 hook", 'node "$CLAUDE_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs hook claude']) {
+      const dir = copyFixture("good");
+      const settings = path.join(dir, ".claude", "settings.json");
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command }] }] } }));
+      expect(cli(["init", "--claude"], dir).code).toBe(0);
+      // The user's own matcher is kept, and no second copy of the hook is added.
+      expect(JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUse).toEqual([{ matcher: "Write", hooks: [{ type: "command", command }] }]);
+    }
   });
 
   it("keeps the user's own hook on its old matcher when it shares a group with ours", () => {

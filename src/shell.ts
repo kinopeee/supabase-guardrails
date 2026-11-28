@@ -75,7 +75,10 @@ export async function analyzeSqlText(
 ): Promise<Finding[]> {
   if (mode.kind === "adhoc") {
     const project = supabaseProjectDir(cwd) ?? cwd;
-    const virtual = path.join(project, "__guardrails_adhoc__.sql");
+    // A file under `supabase/` is checked with that project's settings from config.toml (the schemas
+    // the API exposes, and whether the API is on), the same as a migration written to that project.
+    const sbDir = path.join(project, "supabase");
+    const virtual = path.join(fs.existsSync(sbDir) ? sbDir : project, "__guardrails_adhoc__.sql");
     const res = await runCheck({
       cwd: project,
       sqlFiles: [],
@@ -106,15 +109,17 @@ export async function analyzeSqlText(
  * `cd -P dir` and `cd -- dir`: flags and the end-of-options marker come before the target.
  * Only spaces and tabs may follow them: a newline ends the command (`cd -P` alone goes home).
  */
-const CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
+const CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(--[ \t]+)?`;
 const CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 /** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
 const CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 
-function cdTarget(raw: string): string | undefined {
-  const target = raw.replace(/^["']|["']$/g, "");
+/** `m` is a match of CD_STRICT or CD_LOOSE: group 1 is the end-of-options marker, group 2 the target. */
+function cdTarget(m: RegExpMatchArray): string | undefined {
+  const target = m[2].replace(/^["']|["']$/g, "");
   // `cd -`, and a flag with nothing after it (`cd -P` alone goes home), name no directory.
-  if (/^(?:-[LPe@]*|--)$/.test(target)) return undefined;
+  // After `--` the word is a directory whatever it looks like: `cd -- -P` enters a folder called -P.
+  if (!m[1] && /^(?:-[LPe@]*|--)$/.test(target)) return undefined;
   return target.startsWith("~") || target.includes("$") ? undefined : target;
 }
 
@@ -123,7 +128,7 @@ export function visitedDirs(command: string, cwd: string): string[] {
   const dirs = [cwd];
   let dir = cwd;
   for (const m of command.matchAll(CD_STRICT)) {
-    const target = cdTarget(m[1]);
+    const target = cdTarget(m);
     if (target === undefined) continue;
     dir = path.resolve(dir, target);
     dirs.push(dir);
@@ -138,7 +143,7 @@ export function visitedDirs(command: string, cwd: string): string[] {
  * returned. Watching a folder too many is harmless.
  */
 export function possibleDirs(command: string, cwd: string, max = 64): string[] {
-  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t): t is string => t !== undefined);
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m)).filter((t): t is string => t !== undefined);
   // First the two likely readings of every target: from the start, and as a plain chain of moves.
   // They are few, so no target named in the command is ever left out.
   const dirs = new Set([cwd]);

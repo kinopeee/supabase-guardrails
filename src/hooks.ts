@@ -7,7 +7,7 @@ import { isIgnoredPath, loadConfig as readConfigFile, type Config } from "./conf
 import { findSupabaseRoot, migrationFiles, searchSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, effectiveCwd, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude";
@@ -322,7 +322,8 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
     case "shell": {
       // Claude Code reports the shell's current directory as the payload's top-level cwd.
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path.isAbsolute(d)) ?? root;
-      const config = configFor(cwd, root);
+      // The config of the folder the command ends up in: `cd apps/api && psql ...` follows apps/api's settings.
+      const config = configFor(effectiveCwd(action.command.replace(/\\\n/g, " "), cwd), root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {

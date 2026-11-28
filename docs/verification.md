@@ -111,7 +111,7 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 170 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
+`npm test` runs 174 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
@@ -143,7 +143,7 @@ The Claude Code output format was implemented from the hooks documentation and t
 | `sed -i ... && false` (exit code 1) | `PostToolUseFailure` | **Found.** Same message, also as a blocking error |
 | `sed -i ...` that puts the line back | `PostToolUse` | No output, as intended |
 | `sleep 3 && sed -i ...` started in the background | `PostToolUse`, 0.15 s after the start | **Not found.** The hook ran before the file changed, and nothing ran when the command finished |
-| `sed -i ... && sleep 5` started in the background | `PostToolUse`, soon after the start | **Found.** The file had already changed when the hook ran |
+| `sed -i ... && sleep 5` started in the background (run later, so not in the log below) | `PostToolUse`, soon after the start | **Found.** The file had already changed when the hook ran |
 
 What this shows:
 
@@ -158,7 +158,7 @@ The same session logged its hook calls with `--log`: 224 entries in about four h
 | Result | Calls |
 | --- | --- |
 | Allowed, no output | 219 |
-| Found on purpose (the two `sed -i` tests above) | 2 |
+| Found on purpose (the first two rows of the table above: `sed -i` that succeeds, and `sed -i ... && false`) | 2 |
 | Denied or asked, and wrong | 3 |
 
 - **The 3 wrong results had one cause.** The command wrote a test or a script that contained `supabase db reset --linked` or `rm supabase/migrations/...` as text. Commands are matched as text, so they were treated as if they ran it. Work on this project handles such strings far more often than work on an app does, so this rate should not be read as typical.

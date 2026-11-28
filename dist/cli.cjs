@@ -3122,42 +3122,46 @@ function defaultConfig(dir) {
 }
 var SEVERITIES = ["high", "medium", "low"];
 function readConfig(file, dir, onProblem) {
+  const strict = [];
+  const report = (what, fallback) => {
+    if (onProblem) onProblem(`${what} ${fallback}`);
+    else strict.push(what);
+  };
+  const stopIfStrict = () => {
+    if (strict.length > 0) throw new Error(strict.join("\n"));
+  };
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (err) {
-    const why = err?.message ?? String(err);
-    if (!onProblem) throw new Error(`${file} could not be read: ${why}`);
-    onProblem(`${file} could not be read (${why}). The default settings are used.`);
+    report(`${file} could not be read (${err?.message ?? String(err)}).`, "The default settings are used.");
+    stopIfStrict();
     return defaultConfig(dir);
   }
-  if (onProblem) {
-    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-      onProblem(`${file} must contain a JSON object. The default settings are used.`);
-      return defaultConfig(dir);
-    }
-    const drop = (key2, expected) => {
-      onProblem(`${file}: "${key2}" must be ${expected}. The default is used for it.`);
-      raw = { ...raw };
-      delete raw[key2];
-    };
-    if (raw.failOn !== void 0 && !SEVERITIES.includes(raw.failOn)) drop("failOn", `"high", "medium" or "low"`);
-    if (raw.ignorePaths !== void 0 && !(Array.isArray(raw.ignorePaths) && raw.ignorePaths.every((g) => typeof g === "string"))) {
-      drop("ignorePaths", "a list of strings");
-    }
-    if (raw.rules !== void 0 && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
-    for (const [rule, level] of Object.entries(raw.rules ?? {})) {
-      if (SEVERITIES.includes(level) || level === "off") continue;
-      onProblem(`${file}: rule "${rule}" must be "high", "medium", "low" or "off". The rule's own severity is used.`);
-      raw = { ...raw, rules: { ...raw.rules } };
-      delete raw.rules[rule];
-    }
-    if (raw.baseline !== void 0 && typeof raw.baseline !== "string") drop("baseline", "a file name");
-    if (raw.supabase !== void 0 && typeof raw.supabase !== "boolean") drop("supabase", "true or false");
-    if (raw.exposedSchemas !== void 0 && !(Array.isArray(raw.exposedSchemas) && raw.exposedSchemas.every((s) => typeof s === "string"))) {
-      drop("exposedSchemas", "a list of strings");
-    }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    report(`${file} must contain a JSON object.`, "The default settings are used.");
+    stopIfStrict();
+    return defaultConfig(dir);
   }
+  const drop = (key2, expected) => {
+    report(`${file}: "${key2}" must be ${expected}.`, "The default is used for it.");
+    raw = { ...raw };
+    delete raw[key2];
+  };
+  const isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (raw.failOn !== void 0 && !SEVERITIES.includes(raw.failOn)) drop("failOn", `"high", "medium" or "low"`);
+  if (raw.ignorePaths !== void 0 && !isStrings(raw.ignorePaths)) drop("ignorePaths", "a list of strings");
+  if (raw.rules !== void 0 && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+  for (const [rule, level] of Object.entries(raw.rules ?? {})) {
+    if (SEVERITIES.includes(level) || level === "off") continue;
+    report(`${file}: rule "${rule}" must be "high", "medium", "low" or "off".`, "The rule's own severity is used.");
+    raw = { ...raw, rules: { ...raw.rules } };
+    delete raw.rules[rule];
+  }
+  if (raw.baseline !== void 0 && typeof raw.baseline !== "string") drop("baseline", "a file name");
+  if (raw.supabase !== void 0 && typeof raw.supabase !== "boolean") drop("supabase", "true or false");
+  if (raw.exposedSchemas !== void 0 && !isStrings(raw.exposedSchemas)) drop("exposedSchemas", "a list of strings");
+  stopIfStrict();
   return {
     ...defaultConfig(dir),
     ...raw,
@@ -5164,7 +5168,8 @@ function supabaseProjectDir(dir) {
 async function analyzeSqlText(sql, cwd, config, mode) {
   if (mode.kind === "adhoc") {
     const project = supabaseProjectDir(cwd) ?? cwd;
-    const virtual2 = path6.join(project, "__guardrails_adhoc__.sql");
+    const sbDir = path6.join(project, "supabase");
+    const virtual2 = path6.join(fs5.existsSync(sbDir) ? sbDir : project, "__guardrails_adhoc__.sql");
     const res2 = await runCheck({
       cwd: project,
       sqlFiles: [],
@@ -5190,19 +5195,19 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-var CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
+var CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(--[ \t]+)?`;
 var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
-function cdTarget(raw) {
-  const target = raw.replace(/^["']|["']$/g, "");
-  if (/^(?:-[LPe@]*|--)$/.test(target)) return void 0;
+function cdTarget(m) {
+  const target = m[2].replace(/^["']|["']$/g, "");
+  if (!m[1] && /^(?:-[LPe@]*|--)$/.test(target)) return void 0;
   return target.startsWith("~") || target.includes("$") ? void 0 : target;
 }
 function visitedDirs(command, cwd) {
   const dirs = [cwd];
   let dir = cwd;
   for (const m of command.matchAll(CD_STRICT)) {
-    const target = cdTarget(m[1]);
+    const target = cdTarget(m);
     if (target === void 0) continue;
     dir = path6.resolve(dir, target);
     dirs.push(dir);
@@ -5210,7 +5215,7 @@ function visitedDirs(command, cwd) {
   return dirs;
 }
 function possibleDirs(command, cwd, max = 64) {
-  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t) => t !== void 0);
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m)).filter((t) => t !== void 0);
   const dirs = /* @__PURE__ */ new Set([cwd]);
   let chain = cwd;
   for (const target of targets) {
@@ -5512,7 +5517,7 @@ async function evaluate(action, root, payload) {
     }
     case "shell": {
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
-      const config = configFor(cwd, root);
+      const config = configFor(effectiveCwd(action.command.replace(/\\\n/g, " "), cwd), root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
@@ -5761,6 +5766,10 @@ function claudeHooksConfig(launcher) {
     }
   };
 }
+function isOurHook(h) {
+  const command = String(h?.command ?? "");
+  return /(?:^|[\s/"'=])supabase-guardrails(?=$|[\s/"'@])/.test(command) && /(?:^|\s)["']?hook["']?(?=\s|$)/.test(command);
+}
 function mergeCursorHooks(file, launcher) {
   const current = readJson(file);
   const wanted = cursorHooksConfig(launcher);
@@ -5769,7 +5778,7 @@ function mergeCursorHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    if (list.some((h) => /supabase-guardrails/.test(String(h.command ?? "")) && /\bhook\s+cursor\b/.test(String(h.command ?? "")))) continue;
+    if (list.some(isOurHook)) continue;
     list.push(...entries);
     changed = true;
   }
@@ -5784,7 +5793,7 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const isOurs = (h) => /supabase-guardrails/.test(String(h.command ?? "")) && /\bhook\s+claude\b/.test(String(h.command ?? ""));
+    const isOurs = isOurHook;
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       for (const m of ours) {

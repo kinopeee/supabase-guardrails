@@ -16,7 +16,7 @@ Details that keep false positives down:
 
 - **Edits are checked as the full file after the edit**, together with the other migrations in `supabase/migrations`. A policy written in an earlier migration counts, and a table created in one migration and secured in the next does not fail.
 - **Problems already in the project do not block unrelated edits.** Only findings in the file being written are reported.
-- **Shell commands** are parsed for embedded SQL: quoted SQL (`psql -c "..."`, `supabase db query "..."`), heredocs (`psql <<EOF`), `-f file.sql`, and migrations written from the shell (`cat > supabase/migrations/x.sql <<EOF`). A leading `cd dir &&` is followed, so relative paths resolve the way the shell will run them. A command that runs from a subfolder is checked with the rules of the project above it.
+- **Shell commands** are parsed for embedded SQL: quoted SQL (`psql -c "..."`, `supabase db query "..."`), heredocs (`psql <<EOF`), `-f file.sql`, and migrations written from the shell (`cat > supabase/migrations/x.sql <<EOF`). A leading `cd dir &&` is followed, so relative paths resolve the way the shell will run them. A command that runs from a subfolder is checked with the rules of the project above it, including the schemas that project exposes in `supabase/config.toml`. After `cd apps/api &&`, the `supabase-guardrails.json` of `apps/api` applies.
   - `supabase db reset` (local) is allowed. `--linked` and `--db-url` are denied.
   - `supabase db push` is denied while the migrations contain high findings. `--dry-run` is always allowed.
 - **Medium findings never block** with the default `failOn: "high"`. Neither does anything in `ignorePaths` or anything ignored with a reason.
@@ -47,7 +47,7 @@ Good to know:
 
 - **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file. Finding the problem is certain. Fixing it is up to the agent.
 - **A failed command is handled the same way.** In a live session, `decision: "block"` from `PostToolUseFailure` reached the agent as a blocking error, just like `PostToolUse`.
-- **Any change made while the command ran is reported**, whoever made it. The checker compares the files before and after the command, and cannot tell who changed them. If you save a migration in your editor during a long command, or the agent runs two commands at the same time, the change is reported for that command too. The message therefore says "changed while the shell command ran".
+- **A new problem from any change made while the command ran is reported**, whoever made the change. A change that adds no problem is not reported. The checker compares the files before and after the command, and cannot tell who changed them. If you save a migration in your editor during a long command, or the agent runs two commands at the same time, the change is reported for that command too. The message therefore says "changed while the shell command ran".
 - **Problems that were already there are not reported**, even in a file the command edited or renamed. A command that touches no watched file, such as `npm test`, produces no output.
 - **A known problem that got worse is reported again.** For example, a view that runs with its owner's rights is a medium finding, and becomes high once a command enables RLS on the table it reads.
 - **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.
@@ -116,7 +116,7 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
   - If one setting has the wrong type, for example `"failOn": "never"`, only that setting falls back to its default.
   - If a rule has a level that does not exist, for example `"hihg"`, that rule keeps its own severity.
   - Either way the problem is written to stderr, and Claude Code shows it to the user as a `systemMessage` on every hook call until the file is fixed.
-  - `check` is stricter: it stops with exit code 2 and names the file, because you are there to fix it.
+  - `check` is stricter: for any of these problems it stops with exit code 2 and names the file and the setting, because you are there to fix it. A mistyped `failOn` would otherwise mean that nothing fails.
 - **Deduplication.** Cursor also runs Claude Code hooks from `.claude/settings.json`, so one tool call can reach the checker twice. The first call for a `tool_use_id` does the work and the other returns immediately.
   - `beforeShellExecution` is deduplicated separately, because it is the only Cursor event that can ask the user for confirmation.
   - Lock files live in `$SUPABASE_GUARDRAILS_STATE_DIR`, which defaults to `<tmp>/supabase-guardrails-hooks-<uid>` (private to your user), and expire after two minutes.

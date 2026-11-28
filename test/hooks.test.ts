@@ -321,6 +321,29 @@ describe("Claude Code hooks", () => {
     expect(afterCd.hookSpecificOutput.permissionDecision).toBe("deny");
   });
 
+  it("checks SQL in a command against the schemas the project exposes", async () => {
+    fs.writeFileSync(path.join(project, "supabase", "config.toml"), '[api]\nschemas = ["api"]\n');
+    const bash = (cwd: string, sql: string) =>
+      JSON.stringify({ cwd, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: `psql "$DATABASE_URL" -c "${sql}"` }, tool_use_id: `toolu_${++toolUseCounter}` });
+    for (const cwd of [project, path.join(project, "supabase")]) {
+      // `api` is exposed, so a table there needs RLS; `public` is not exposed in this project.
+      const exposed = JSON.parse((await runHook(bash(cwd, "create table api.notes (id int);"))).stdout);
+      expect(exposed.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect((await runHook(bash(cwd, "create table public.notes (id int);"))).stdout).toBe("");
+    }
+  });
+
+  it("uses the config of the folder the command enters", async () => {
+    const api = path.join(project, "apps", "api");
+    fs.mkdirSync(api, { recursive: true });
+    fs.writeFileSync(path.join(api, "supabase-guardrails.json"), JSON.stringify({ supabase: false }));
+    const sql = "alter table public.todos disable row level security;";
+    const bash = (command: string) => JSON.stringify({ cwd: project, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id: `toolu_${++toolUseCounter}` });
+    // apps/api has switched the Supabase rules off for itself; the project root has not.
+    expect((await runHook(bash(`cd apps/api && psql "$DATABASE_URL" -c "${sql}"`))).stdout).toBe("");
+    expect(JSON.parse((await runHook(bash(`psql "$DATABASE_URL" -c "${sql}"`))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
   it("feeds medium findings back after the write (PostToolUse)", async () => {
     const file = path.join(project, "supabase/migrations/20240102000000_p.sql");
     fs.writeFileSync(file, `create policy "team edit" on public.todos for update to authenticated using (auth.uid() is not null);\n`);
@@ -531,18 +554,25 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
   });
 
   it("does not call an old supabase folder new when the folder search was cut short", async () => {
-    // More folders than the search visits. Whether it reaches zz before the command depends on the
-    // order the file system lists them in; after the command it always does.
-    const zz = path.join(project, "zz", "supabase", "migrations");
-    fs.mkdirSync(zz, { recursive: true });
-    fs.writeFileSync(path.join(zz, "20240101000000_legacy.sql"), "create table public.legacy (id int);\n");
-    const fillers = Array.from({ length: 2100 }, (_, i) => path.join(project, `d${String(i).padStart(4, "0")}`));
+    // Twice as many folders as the search visits, and twelve old projects among them. Which of them
+    // the search reaches depends on the order the file system lists folders in, so the test does
+    // not rely on one: it needs at least one project out of reach before the command.
+    const old = Array.from({ length: 12 }, (_, i) => path.join(project, `zz${String(i).padStart(2, "0")}`));
+    for (const dir of old) {
+      fs.mkdirSync(path.join(dir, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "supabase", "migrations", "20240101000000_legacy.sql"), "create table public.legacy (id int);\n");
+    }
+    const fillers = Array.from({ length: 4000 }, (_, i) => path.join(project, `d${String(i).padStart(4, "0")}`));
     for (const dir of fillers) fs.mkdirSync(dir);
-    expect(searchSupabaseRoots(project).cutShort).toBe(true);
+    const before = searchSupabaseRoots(project);
+    expect(before.cutShort).toBe(true);
+    expect(old.filter((dir) => !before.roots.includes(dir)).length).toBeGreaterThan(0);
+
     const out = await bashThenPost("rm -rf d*", () => {
       for (const dir of fillers) fs.rmdirSync(dir);
     });
-    expect(searchSupabaseRoots(project)).toEqual({ roots: expect.arrayContaining([path.join(project, "zz")]), cutShort: false });
+    // Now every old project is in reach. None of them is new, so nothing is reported.
+    expect(searchSupabaseRoots(project)).toEqual({ roots: expect.arrayContaining(old), cutShort: false });
     expect(out).toBeUndefined();
   });
 
@@ -584,8 +614,11 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     // `cd -P` alone goes home; the cd on the next line is a separate command.
     expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).toContain("/workspace/sibling");
     expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).not.toContain("/repo/-P");
-    // After the end-of-options marker, a name that starts with a dash is a directory.
+    // After the end-of-options marker, a name that starts with a dash is a directory, even one that looks like a flag.
     expect(possibleDirs("cd -- -drafts && python3 gen.py", "/repo")).toContain("/repo/-drafts");
+    expect(possibleDirs("cd -- -P && python3 gen.py", "/repo")).toContain("/repo/-P");
+    expect(effectiveCwd("cd -- -P && psql -f danger.sql", "/work")).toBe("/work/-P");
+    expect(effectiveCwd("cd -P && psql -f danger.sql", "/work")).toBe("/work");
     // The same parsing decides which project `supabase db push` is checked against.
     expect(effectiveCwd("cd -- apps/web && supabase db push", "/repo")).toBe("/repo/apps/web");
   });
