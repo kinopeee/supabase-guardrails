@@ -63,7 +63,7 @@ The two checks complement each other:
 - **Static check (this project).** Needs no database and runs in under a second. It explains each finding for beginners and catches destructive SQL and leaked keys.
 - **Advisors ([splinter](https://github.com/supabase/splinter)).** Sees the real catalog: grants, functions created by extensions, objects created dynamically. These are things a static check cannot know.
 
-Rule IDs are aligned (for example, `rls_disabled_in_public` is splinter `0013_rls_disabled_in_public`), so the two reports read the same. The generated job skips itself when the repository has no `supabase/config.toml`.
+Rule IDs are aligned (for example, `rls_disabled_in_public` is splinter `0013_rls_disabled_in_public`), so the two reports read the same. The generated job skips itself when the repository has no Supabase config (`config.toml`, `config.json` or `config.jsonc` under `supabase/`).
 
 ## This repository: demo safety and permission tests
 
@@ -119,7 +119,9 @@ install CI into your application or verify your application's permissions.**
 
 1. Run `npx supabase-guardrails init --ci` in your application's repository root.
    The generated workflow includes static checks, the Security Advisor and
-   **Supabase permission tests**. Commit the workflow.
+   **Supabase permission tests** using CLI 3.4.0 (TOML/JSON/JSONC config support).
+   Use the same CLI version locally; the demo above retains its tested v2 setup.
+   Commit the workflow.
 2. Decide which data is public, owner-only or shared with a team. Ask your agent
    to write pgTAP tests under `supabase/tests/database/`, using your **real
    migrations and access rules**. The demo tests above are a worked example, not
@@ -138,9 +140,9 @@ Existing workflow files are preserved by `init`; compare yours with the
 job manually when upgrading. For a monorepo, adapt the paths and working
 directory to the application's Supabase folder.
 
-**No tests is not a pass.** In a project with `supabase/config.toml`, the generated
-permission job fails with setup instructions when it finds no SQL tests. Without
-that config it explicitly reports that permissions were not tested. The job can
+**No tests is not a pass.** In a project with a Supabase config, the generated
+permission job fails with setup instructions when it finds no `.sql` or `.pg`
+tests. Without a config it explicitly reports that permissions were not tested. The job can
 check that tests exist and pass, but cannot prove you covered every private table.
 
 You can give your agent this instruction (fill in your data-access requirements):

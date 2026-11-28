@@ -93,7 +93,7 @@ describe("init", () => {
       const text = fs.readFileSync(workflow, "utf8");
       expect(text).toBe(fs.readFileSync(path.join(__dirname, "../templates/github-workflow.yml"), "utf8"));
       expect(text).toContain("run: supabase test db");
-      expect(text).toContain("version: 2.72.7");
+      expect(text).toContain("version: 3.4.0");
       expect(text).toContain("run: supabase stop --no-backup");
 
       const prerequisite = text.match(/id: tests\n        shell: bash\n        run: \|\n((?:          .*\n)+)/)?.[1];
@@ -116,7 +116,20 @@ describe("init", () => {
       expect(check().status).toBe(0);
       expect(fs.readFileSync(output, "utf8")).toBe("found=true\n");
 
-      fs.unlinkSync(output);
+      fs.renameSync(path.join(tests, "permissions.test.sql"), path.join(tests, "permissions.test.pg"));
+      for (const config of ["config.json", "config.jsonc"]) {
+        fs.renameSync(path.join(dir, "supabase/config.toml"), path.join(dir, "supabase", config));
+        fs.rmSync(output, { force: true });
+        expect(check().status).toBe(0);
+        expect(fs.readFileSync(output, "utf8")).toBe("found=true\n");
+        fs.unlinkSync(path.join(tests, "permissions.test.pg"));
+        fs.rmSync(output, { force: true });
+        expect(check().status).toBe(1);
+        expect(fs.existsSync(output)).toBe(false);
+        fs.writeFileSync(path.join(tests, "permissions.test.pg"), "select 1;\n");
+        fs.renameSync(path.join(dir, "supabase", config), path.join(dir, "supabase/config.toml"));
+      }
+
       fs.unlinkSync(path.join(dir, "supabase/config.toml"));
       const absent = check();
       expect(absent.status).toBe(0);
