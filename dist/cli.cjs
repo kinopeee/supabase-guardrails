@@ -5161,13 +5161,21 @@ function visitedDirs(command, cwd) {
   return dirs;
 }
 function possibleDirs(command, cwd, max = 64) {
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[2])).filter((t) => t !== void 0);
   const dirs = /* @__PURE__ */ new Set([cwd]);
-  for (const m of command.matchAll(CD_LOOSE)) {
-    const target = cdTarget(m[2]);
-    if (target === void 0) continue;
-    for (const from of [...dirs]) {
-      if (dirs.size >= max) break;
-      dirs.add(path6.resolve(from, target));
+  let chain = cwd;
+  for (const target of targets) {
+    dirs.add(path6.resolve(cwd, target));
+    chain = path6.resolve(chain, target);
+    dirs.add(chain);
+  }
+  const seen = /* @__PURE__ */ new Set([cwd]);
+  for (const target of targets) {
+    for (const from of [...seen]) {
+      if (dirs.size >= max && seen.size >= max) break;
+      const next = path6.resolve(from, target);
+      seen.add(next);
+      if (dirs.size < max) dirs.add(next);
     }
   }
   return [...dirs];

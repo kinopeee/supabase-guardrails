@@ -114,13 +114,24 @@ export function visitedDirs(command: string, cwd: string): string[] {
  * returned. Watching a folder too many is harmless.
  */
 export function possibleDirs(command: string, cwd: string, max = 64): string[] {
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[2])).filter((t): t is string => t !== undefined);
+  // First the two likely readings of every target: from the start, and as a plain chain of moves.
+  // They are few, so no target named in the command is ever left out.
   const dirs = new Set([cwd]);
-  for (const m of command.matchAll(CD_LOOSE)) {
-    const target = cdTarget(m[2]);
-    if (target === undefined) continue;
-    for (const from of [...dirs]) {
-      if (dirs.size >= max) break;
-      dirs.add(path.resolve(from, target));
+  let chain = cwd;
+  for (const target of targets) {
+    dirs.add(path.resolve(cwd, target));
+    chain = path.resolve(chain, target);
+    dirs.add(chain);
+  }
+  // Then the other combinations, for moves that ended with a subshell, up to a limit.
+  const seen = new Set([cwd]);
+  for (const target of targets) {
+    for (const from of [...seen]) {
+      if (dirs.size >= max && seen.size >= max) break;
+      const next = path.resolve(from, target);
+      seen.add(next);
+      if (dirs.size < max) dirs.add(next);
     }
   }
   return [...dirs];

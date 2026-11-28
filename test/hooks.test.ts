@@ -531,6 +531,26 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(possibleDirs(Array(20).fill("cd a").join(" && "), "/repo").length).toBeLessThanOrEqual(64);
   });
 
+  it("always watches a directory named in the command, however many subshells came before it", () => {
+    const subshells = ["a", "b", "c", "d", "e", "f", "g", "h"].map((n) => `(cd apps/${n} && npm test)`).join("; ");
+    expect(possibleDirs(`${subshells}; cd apps/web && python3 setup.py`, "/repo")).toContain("/repo/apps/web");
+  });
+
+  it("keeps both matches when two renamed findings with the same message differ in severity", async () => {
+    const legacy = "create table public.legacy (id int);\n";
+    const dir = (name: string) => path.join(project, "apps", name, "supabase", "migrations");
+    for (const name of ["a", "b"]) {
+      fs.mkdirSync(dir(name), { recursive: true });
+      fs.writeFileSync(path.join(dir(name), "20240101000000_legacy.sql"), legacy);
+    }
+    // apps/a rates the finding high (default); apps/b rates it medium.
+    fs.writeFileSync(path.join(project, "apps", "b", "supabase-guardrails.json"), JSON.stringify({ rules: { rls_disabled_in_public: "medium" } }));
+    const out = await bashThenPost("python3 renumber.py", () => {
+      for (const name of ["b", "a"]) fs.renameSync(path.join(dir(name), "20240101000000_legacy.sql"), path.join(dir(name), "20240101000001_legacy.sql"));
+    });
+    expect(out).toBeUndefined();
+  });
+
   it("does not report an env file that was already next to a supabase folder the command created", async () => {
     const env = fs.readFileSync(path.join(FIXTURES, "bad", ".env.local"), "utf8");
     const serviceLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY"))!.replace(/ #.*/, "");
