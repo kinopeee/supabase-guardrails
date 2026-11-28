@@ -111,7 +111,7 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 117 tests, on Node 18, 20 and 22 in CI:
+`npm test` runs 140 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.

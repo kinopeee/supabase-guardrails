@@ -5121,14 +5121,20 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-function effectiveCwd(command, cwd) {
+function visitedDirs(command, cwd) {
+  const dirs = [cwd];
   let dir = cwd;
   for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
     const target = m[1].replace(/^["']|["']$/g, "");
     if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
     dir = path6.resolve(dir, target);
+    dirs.push(dir);
   }
-  return dir;
+  return dirs;
+}
+function effectiveCwd(command, cwd) {
+  const dirs = visitedDirs(command, cwd);
+  return dirs[dirs.length - 1];
 }
 async function analyzeCommand(command, hookCwd, config) {
   const findings = [];
@@ -5287,7 +5293,7 @@ async function checkFile(abs, root, content) {
   const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, overrides, onlyFiles: /* @__PURE__ */ new Set([abs]) });
   return activeFindings(res.findings);
 }
-async function checkChangedFiles(files, root) {
+async function checkWatchedFiles(files, root) {
   const byDir = /* @__PURE__ */ new Map();
   for (const f of files) byDir.set(path7.dirname(f), [...byDir.get(path7.dirname(f)) ?? [], f]);
   const out = [];
@@ -5295,9 +5301,7 @@ async function checkChangedFiles(files, root) {
     const config = loadConfig(dir, root);
     const wanted = group.filter((f) => !isIgnoredPath(f, config));
     if (wanted.length === 0) continue;
-    const sql = wanted.filter((f) => f.endsWith(".sql"));
-    const sbRoot = sql.length > 0 ? findSupabaseRoot(dir, root) : void 0;
-    const sqlFiles = [.../* @__PURE__ */ new Set([...sbRoot ? migrationFiles(sbRoot) : [], ...sql])];
+    const sqlFiles = wanted.filter((f) => f.endsWith(".sql"));
     const otherFiles = wanted.filter((f) => !f.endsWith(".sql"));
     const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, onlyFiles: new Set(wanted) });
     out.push(...activeFindings(res.findings));
@@ -5305,7 +5309,14 @@ async function checkChangedFiles(files, root) {
   return out;
 }
 function stateDir() {
-  return process.env.SUPABASE_GUARDRAILS_STATE_DIR || path7.join(os.tmpdir(), "supabase-guardrails-hooks");
+  if (process.env.SUPABASE_GUARDRAILS_STATE_DIR) return process.env.SUPABASE_GUARDRAILS_STATE_DIR;
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  return path7.join(os.tmpdir(), `supabase-guardrails-hooks${uid}`);
+}
+function ensureStateDir() {
+  const dir = stateDir();
+  fs6.mkdirSync(dir, { recursive: true, mode: 448 });
+  return dir;
 }
 function watchedFiles(dirs) {
   const out = {};
@@ -5329,19 +5340,23 @@ function watchedFiles(dirs) {
 function snapshotPath(toolUseId) {
   return path7.join(stateDir(), (0, import_node_crypto2.createHash)("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
 }
-function saveShellSnapshot(payload, root, cwd, command) {
+async function saveShellSnapshot(payload, root, cwd, command) {
   if (!payload.tool_use_id) return;
   try {
     const dirs = /* @__PURE__ */ new Set([path7.resolve(root)]);
-    for (const start of [root, payload.cwd, cwd, effectiveCwd(command.replace(/\\\n/g, " "), cwd)]) {
-      if (typeof start !== "string" || !path7.isAbsolute(start)) continue;
+    for (const start of [cwd, ...visitedDirs(command.replace(/\\\n/g, " "), cwd)]) {
+      dirs.add(start);
       const sb = findSupabaseRoot(start, root);
       if (sb) dirs.add(sb);
     }
-    const snapshot = { root, dirs: [...dirs], files: watchedFiles([...dirs]) };
-    fs6.mkdirSync(stateDir(), { recursive: true });
-    fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot));
-  } catch {
+    const files = watchedFiles([...dirs]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => f.fingerprint);
+    const snapshot = { root, dirs: [...dirs], files, known };
+    ensureStateDir();
+    fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
+  } catch (err) {
+    process.stderr.write(`supabase-guardrails: could not record files before the command: ${err?.message ?? String(err)}
+`);
   }
 }
 function takeShellSnapshot(payload) {
@@ -5372,22 +5387,28 @@ async function evaluate(action, root, payload) {
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path7.relative(root, abs)), what: "write" };
     }
     case "shell": {
-      const cwd = action.cwd && path7.isAbsolute(action.cwd) ? action.cwd : root;
+      const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
       const config = loadConfig(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
-      if (verdict.decision !== "deny") saveShellSnapshot(payload, root, cwd, action.command);
+      if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
+        await saveShellSnapshot(payload, root, cwd, action.command);
+      }
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
     }
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return void 0;
       const after = watchedFiles(before.dirs);
-      const changed = Object.keys(after).filter((f) => {
+      const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
-        return !was || was[0] !== after[f][0] || was[1] !== after[f][1];
+        const now = after[f];
+        return !was || !now || was[0] !== now[0] || was[1] !== now[1];
       });
       if (changed.length === 0) return void 0;
-      const findings = (await checkChangedFiles(changed, before.root)).filter((f) => f.severity !== "low");
+      const touched = new Set(changed.map((f) => path7.dirname(f)));
+      const known = new Set(before.known ?? []);
+      const recheck = Object.keys(after).filter((f) => touched.has(path7.dirname(f)));
+      const findings = (await checkWatchedFiles(recheck, before.root)).filter((f) => f.severity !== "low" && !known.has(f.fingerprint));
       const files = [...new Set(findings.map((f) => f.file))];
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
@@ -5411,7 +5432,7 @@ function claimOnce(payload, phase) {
   const dir = stateDir();
   const lock = path7.join(dir, (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
-    fs6.mkdirSync(dir, { recursive: true });
+    ensureStateDir();
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 36e5;
       for (const f of fs6.readdirSync(dir)) {
@@ -5605,13 +5626,18 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const ours = list.filter((m) => (m.hooks ?? []).some((h) => String(h.command ?? "").includes("supabase-guardrails")));
+    const isOurs = (h) => String(h.command ?? "").includes("supabase-guardrails");
+    const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       for (const m of ours) {
-        if (OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) {
+        if (!OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) continue;
+        if (m.hooks.every(isOurs)) {
           m.matcher = entries[0].matcher;
-          changed = true;
+        } else {
+          list.push({ ...entries[0], hooks: m.hooks.filter(isOurs) });
+          m.hooks = m.hooks.filter((h) => !isOurs(h));
         }
+        changed = true;
       }
       continue;
     }

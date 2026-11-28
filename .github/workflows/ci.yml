@@ -39,10 +39,12 @@ jobs:
           node-version: 18
       - name: Good fixture passes
         run: node dist/cli.cjs check test/fixtures/good
-      - name: Bad fixture fails
+      - name: Bad fixture fails with exit code 1 (findings, not a crash)
         run: |
-          if node dist/cli.cjs check test/fixtures/bad > /dev/null; then
-            echo "The bad fixture should have failed the check."
+          code=0
+          node dist/cli.cjs check test/fixtures/bad > /dev/null || code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "Expected exit code 1 for the bad fixture, got $code."
             exit 1
           fi
 

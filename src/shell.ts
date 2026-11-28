@@ -85,15 +85,23 @@ export async function analyzeSqlText(
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
 
-/** Agents prefix most commands with `cd <dir> &&`; paths in the rest of the command are relative to that. */
-export function effectiveCwd(command: string, cwd: string): string {
+/** Every directory a command works in, in order: the starting one, then each `cd` target. */
+export function visitedDirs(command: string, cwd: string): string[] {
+  const dirs = [cwd];
   let dir = cwd;
   for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
     const target = m[1].replace(/^["']|["']$/g, "");
     if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
     dir = path.resolve(dir, target);
+    dirs.push(dir);
   }
-  return dir;
+  return dirs;
+}
+
+/** Agents prefix most commands with `cd <dir> &&`; paths in the rest of the command are relative to that. */
+export function effectiveCwd(command: string, cwd: string): string {
+  const dirs = visitedDirs(command, cwd);
+  return dirs[dirs.length - 1];
 }
 
 export async function analyzeCommand(command: string, hookCwd: string, config: Config): Promise<Verdict> {

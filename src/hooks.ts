@@ -7,7 +7,7 @@ import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { findSupabaseRoot, migrationFiles, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, effectiveCwd, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, visitedDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude";
@@ -148,8 +148,12 @@ async function checkFile(abs: string, root: string, content: string | undefined)
   return activeFindings(res.findings);
 }
 
-/** Findings in several files at once; files in one folder share a config and a migration history. */
-async function checkChangedFiles(files: string[], root: string): Promise<Finding[]> {
+/**
+ * Checks the watched files as whole folders: files in one folder share a config, and migrations are
+ * replayed together. Findings are reported for every file given, not only the edited one, because an
+ * edit to one migration can open a table that an earlier migration created.
+ */
+async function checkWatchedFiles(files: string[], root: string): Promise<Finding[]> {
   const byDir = new Map<string, string[]>();
   for (const f of files) byDir.set(path.dirname(f), [...(byDir.get(path.dirname(f)) ?? []), f]);
   const out: Finding[] = [];
@@ -157,9 +161,7 @@ async function checkChangedFiles(files: string[], root: string): Promise<Finding
     const config = loadConfig(dir, root);
     const wanted = group.filter((f) => !isIgnoredPath(f, config));
     if (wanted.length === 0) continue;
-    const sql = wanted.filter((f) => f.endsWith(".sql"));
-    const sbRoot = sql.length > 0 ? findSupabaseRoot(dir, root) : undefined;
-    const sqlFiles = [...new Set([...(sbRoot ? migrationFiles(sbRoot) : []), ...sql])];
+    const sqlFiles = wanted.filter((f) => f.endsWith(".sql"));
     const otherFiles = wanted.filter((f) => !f.endsWith(".sql"));
     const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, onlyFiles: new Set(wanted) });
     out.push(...activeFindings(res.findings));
@@ -167,20 +169,32 @@ async function checkChangedFiles(files: string[], root: string): Promise<Finding
   return out;
 }
 
+/** Private to the user: on a shared /tmp another account could otherwise own the folder or read the file lists. */
 function stateDir(): string {
-  return process.env.SUPABASE_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "supabase-guardrails-hooks");
+  if (process.env.SUPABASE_GUARDRAILS_STATE_DIR) return process.env.SUPABASE_GUARDRAILS_STATE_DIR;
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  return path.join(os.tmpdir(), `supabase-guardrails-hooks${uid}`);
+}
+
+function ensureStateDir(): string {
+  const dir = stateDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
 }
 
 /**
  * A shell command can rewrite a migration or an env file with any tool (sed -i, python, git checkout),
- * and the command text does not say what the result will be. So we note mtime and size before the
- * command and re-check the files that differ afterwards.
+ * and the command text does not say what the result will be. So before the command we note mtime and
+ * size of the watched files and the findings that already exist, and afterwards we re-check the
+ * folders where something differs and report only findings that are new.
  */
 interface ShellSnapshot {
   root: string;
   /** Folders whose `.env*` files and `supabase/migrations/*.sql` are watched. */
   dirs: string[];
   files: Record<string, [mtimeMs: number, size: number]>;
+  /** Fingerprints of the findings that were there before the command. */
+  known: string[];
 }
 
 function watchedFiles(dirs: string[]): Record<string, [number, number]> {
@@ -209,20 +223,25 @@ function snapshotPath(toolUseId: string): string {
   return path.join(stateDir(), createHash("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
 }
 
-function saveShellSnapshot(payload: any, root: string, cwd: string, command: string): void {
+async function saveShellSnapshot(payload: any, root: string, cwd: string, command: string): Promise<void> {
   if (!payload.tool_use_id) return;
   try {
+    // Every folder the command works in is watched, even when it has no supabase/ folder yet:
+    // the command may create the first migration there.
     const dirs = new Set<string>([path.resolve(root)]);
-    for (const start of [root, payload.cwd, cwd, effectiveCwd(command.replace(/\\\n/g, " "), cwd)]) {
-      if (typeof start !== "string" || !path.isAbsolute(start)) continue;
+    for (const start of [cwd, ...visitedDirs(command.replace(/\\\n/g, " "), cwd)]) {
+      dirs.add(start);
       const sb = findSupabaseRoot(start, root);
       if (sb) dirs.add(sb);
     }
-    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files: watchedFiles([...dirs]) };
-    fs.mkdirSync(stateDir(), { recursive: true });
-    fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot));
-  } catch {
+    const files = watchedFiles([...dirs]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => f.fingerprint);
+    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known };
+    ensureStateDir();
+    fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 0o600 });
+  } catch (err) {
     // Without a snapshot the post-command check is skipped; the command itself is not affected.
+    process.stderr.write(`supabase-guardrails: could not record files before the command: ${(err as Error)?.message ?? String(err)}\n`);
   }
 }
 
@@ -255,22 +274,31 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write" };
     }
     case "shell": {
-      const cwd = action.cwd && path.isAbsolute(action.cwd) ? action.cwd : root;
+      // Claude Code reports the shell's current directory as the payload's top-level cwd.
+      const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path.isAbsolute(d)) ?? root;
       const config = loadConfig(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
-      if (verdict.decision !== "deny") saveShellSnapshot(payload, root, cwd, action.command);
+      // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
+      if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
+        await saveShellSnapshot(payload, root, cwd, action.command);
+      }
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
     }
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return undefined;
       const after = watchedFiles(before.dirs);
-      const changed = Object.keys(after).filter((f) => {
+      // Changed, new and deleted files: deleting the migration that enabled RLS opens the table too.
+      const changed = [...new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
-        return !was || was[0] !== after[f][0] || was[1] !== after[f][1];
+        const now = after[f];
+        return !was || !now || was[0] !== now[0] || was[1] !== now[1];
       });
       if (changed.length === 0) return undefined;
-      const findings = (await checkChangedFiles(changed, before.root)).filter((f) => f.severity !== "low");
+      const touched = new Set(changed.map((f) => path.dirname(f)));
+      const known = new Set(before.known ?? []);
+      const recheck = Object.keys(after).filter((f) => touched.has(path.dirname(f)));
+      const findings = (await checkWatchedFiles(recheck, before.root)).filter((f) => f.severity !== "low" && !known.has(f.fingerprint));
       const files = [...new Set(findings.map((f) => f.file))];
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
@@ -300,7 +328,7 @@ function claimOnce(payload: any, phase: string): boolean {
   const dir = stateDir();
   const lock = path.join(dir, createHash("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    ensureStateDir();
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 3600_000;
       for (const f of fs.readdirSync(dir)) {

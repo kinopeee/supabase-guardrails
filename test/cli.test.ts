@@ -131,4 +131,20 @@ describe("init", () => {
     write("Write");
     expect(matcherAfterInit()).toEqual(["Write"]);
   });
+
+  it("keeps the user's own hook on its old matcher when it shares a group with ours", () => {
+    const dir = copyFixture("good");
+    const settings = path.join(dir, ".claude", "settings.json");
+    const ours = { type: "command", command: "npx --yes supabase-guardrails@0.1.0 hook claude" };
+    const theirs = { type: "command", command: "./format.sh" };
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write|Edit|MultiEdit", hooks: [ours, theirs] }] } }));
+    expect(cli(["init", "--claude"], dir).code).toBe(0);
+    expect(cli(["init", "--claude"], dir).code).toBe(0);
+    const post = JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUse;
+    expect(post).toHaveLength(2);
+    expect(post[0]).toEqual({ matcher: "Write|Edit|MultiEdit", hooks: [theirs] });
+    expect(post[1].matcher).toBe("Write|Edit|MultiEdit|Bash");
+    expect(post[1].hooks).toEqual([ours]);
+  });
 });

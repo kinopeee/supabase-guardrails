@@ -32,26 +32,28 @@ python3 scripts/set_env.py
 
 The command text does not say what the file will contain afterwards. So in Claude Code the checker compares the files before and after the command:
 
-1. **Before the command** (`PreToolUse` for `Bash`), it records the modification time and size of every watched file. The record is stored under the call's `tool_use_id`.
-2. **After the command**, it looks at the same files again. Claude Code fires `PostToolUse` when the command succeeded and `PostToolUseFailure` when it exited with a non-zero code. Both run the same check, because a failed command such as `sed -i ... && false` has still changed the file. Only files whose time or size changed, and files that are new, are checked.
+1. **Before the command** (`PreToolUse` for `Bash`), it records the modification time and size of every watched file, and the findings that already exist in them. The record is stored under the call's `tool_use_id`.
+2. **After the command**, it looks at the same files again. Claude Code fires `PostToolUse` when the command succeeded and `PostToolUseFailure` when it exited with a non-zero code. Both run the same check, because a failed command such as `sed -i ... && false` has still changed the file. If a file changed, is new, or was deleted, the files in that folder are checked again, and only findings that were not there before are reported.
 3. **On a high finding** it returns `decision: "block"` with the fix. Medium findings are added to the agent's context. Low findings are not reported.
 
 Watched files:
 
-- `supabase/migrations/*.sql`. The `supabase` folder is searched from the project root, from the current directory, and from the directory of a leading `cd dir &&`.
-- `.env` and `.env.*` in the project root, and next to the `supabase` folder.
+- `supabase/migrations/*.sql`. The `supabase` folder is searched from the project root, from the shell's current directory, and from every directory the command enters with `cd`.
+- `.env` and `.env.*` in those same directories, and next to the `supabase` folder.
+- A directory without a `supabase` folder is watched too, so the first migration a command creates there is checked.
 
 Good to know:
 
 - **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file.
-- **Problems that were already there are not reported.** A command that touches no watched file, such as `npm test`, produces no output.
-- **A changed migration is checked together with the other migrations**, the same way a write is.
-- **A deleted file is not reported here.** Deleting a migration is caught before the command runs.
+- **Problems that were already there are not reported**, even in a file the command edited. A command that touches no watched file, such as `npm test`, produces no output.
+- **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.
+- **Deleting a migration counts as a change.** If the deleted file was the one that enabled RLS, the table is reported.
 - **A command that was denied gets no record**, because it never runs.
 - **A command that needs confirmation does get a record.** If the user lets it run, the files are checked afterwards like any other command.
 - **No `tool_use_id`, or no record, means no check.** The hook then prints nothing.
 - The record is deleted when it is read. Records left behind by commands that never finished are removed after an hour.
-- Recording costs one `stat` call per watched file, so it does not slow the hook down noticeably.
+- Recording runs the normal check on the watched files once before each command. That is the same cost as checking one migration write (see [verification](verification.md)).
+- If the record cannot be written, the hook logs that to stderr and the command runs as usual.
 
 This is not set up for Cursor. Cursor's `postToolUse` can only add context, and Cursor's shell hook only runs for commands that match `supabase|psql|pgcli|migrations`.
 
@@ -77,7 +79,7 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
   - SQL that cannot be parsed is reported as low and does not block.
 - **Deduplication.** Cursor also runs Claude Code hooks from `.claude/settings.json`, so one tool call can reach the checker twice. The first call for a `tool_use_id` does the work and the other returns immediately.
   - `beforeShellExecution` is deduplicated separately, because it is the only Cursor event that can ask the user for confirmation.
-  - Lock files live in `$SUPABASE_GUARDRAILS_STATE_DIR`, which defaults to `<tmp>/supabase-guardrails-hooks`, and expire after two minutes.
+  - Lock files live in `$SUPABASE_GUARDRAILS_STATE_DIR`, which defaults to `<tmp>/supabase-guardrails-hooks-<uid>` (private to your user), and expire after two minutes.
 
 ## Debugging
 
