@@ -3428,7 +3428,7 @@ function findSupabaseRoot(dir, stopAt) {
     d = path3.dirname(d);
   }
 }
-function nestedSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
+function searchSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
   const out = [];
   let seen = 0;
   const visit = (dir, depth) => {
@@ -3448,7 +3448,7 @@ function nestedSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
     }
   };
   visit(path3.resolve(root), 0);
-  return out;
+  return { roots: out, cutShort: seen > maxDirs };
 }
 function listDir(dir) {
   try {
@@ -5466,7 +5466,8 @@ function snapshotPath(toolUseId) {
 async function saveShellSnapshot(payload, root, cwd, command) {
   if (!payload.tool_use_id) return;
   try {
-    const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...nestedSupabaseRoots(root)]);
+    const search = searchSupabaseRoots(root);
+    const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...search.roots]);
     for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
@@ -5474,7 +5475,7 @@ async function saveShellSnapshot(payload, root, cwd, command) {
     }
     const files = watchedFiles([...dirs]);
     const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity, path7.dirname(path7.resolve(root, f.file))]);
-    const snapshot = { root, dirs: [...dirs], files, known };
+    const snapshot = { root, dirs: [...dirs], files, known, searchCutShort: search.cutShort };
     ensureStateDir();
     fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
   } catch (err) {
@@ -5521,7 +5522,8 @@ async function evaluate(action, root, payload) {
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return void 0;
-      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      const search = searchSupabaseRoots(before.root);
+      const created = before.searchCutShort || search.cutShort ? [] : search.roots.filter((d) => !before.dirs.includes(d));
       const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
       const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
@@ -5556,7 +5558,7 @@ async function evaluate(action, root, payload) {
       }
       const findings = fresh.filter((f) => f.severity !== "low").map((f) => ({ ...f, file: displayPath(before.root, f.file) }));
       const files = [...new Set(findings.map((f) => f.file))];
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed while the shell command ran)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig2(root);
@@ -5767,7 +5769,7 @@ function mergeCursorHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    if (list.some((h) => String(h.command ?? "").includes("supabase-guardrails"))) continue;
+    if (list.some((h) => /supabase-guardrails/.test(String(h.command ?? "")) && /\bhook\s+cursor\b/.test(String(h.command ?? "")))) continue;
     list.push(...entries);
     changed = true;
   }
@@ -5782,7 +5784,7 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const isOurs = (h) => String(h.command ?? "").includes("supabase-guardrails");
+    const isOurs = (h) => /supabase-guardrails/.test(String(h.command ?? "")) && /\bhook\s+claude\b/.test(String(h.command ?? ""));
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       for (const m of ours) {

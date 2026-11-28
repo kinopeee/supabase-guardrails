@@ -41,12 +41,13 @@ Watched files:
 - `supabase/migrations/*.sql`. The `supabase` folder is searched in the project root and up to three folders below it (for example `apps/web/supabase`), from the shell's current directory, and from every directory the command enters with `cd`, `pushd` or `git -C`.
 - `.env` and `.env.*` in those same directories, and next to the `supabase` folder.
 - A directory without a `supabase` folder is watched too, so the first migration a command creates there is checked.
-- After the command, the project is searched again for new `supabase` folders, so one that the command created by path is checked as well. Only its migrations are checked: env files next to it were not recorded before the command.
+- After the command, the project is searched again for new `supabase` folders, so one that the command created by path is checked as well. Only its migrations are checked: env files next to it were not recorded before the command. The search visits at most 2000 folders. In a project with more, a folder that turns up only after the command may just have been out of reach before, so it is not treated as new.
 
 Good to know:
 
 - **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file. Finding the problem is certain. Fixing it is up to the agent.
 - **A failed command is handled the same way.** In a live session, `decision: "block"` from `PostToolUseFailure` reached the agent as a blocking error, just like `PostToolUse`.
+- **Any change made while the command ran is reported**, whoever made it. The checker compares the files before and after the command, and cannot tell who changed them. If you save a migration in your editor during a long command, or the agent runs two commands at the same time, the change is reported for that command too. The message therefore says "changed while the shell command ran".
 - **Problems that were already there are not reported**, even in a file the command edited or renamed. A command that touches no watched file, such as `npm test`, produces no output.
 - **A known problem that got worse is reported again.** For example, a view that runs with its owner's rights is a medium finding, and becomes high once a command enables RLS on the table it reads.
 - **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.

@@ -66,7 +66,8 @@ function mergeCursorHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    if (list.some((h) => String(h.command ?? "").includes("supabase-guardrails"))) continue;
+    // The name alone is not enough: it can be part of the project folder's own path.
+    if (list.some((h) => /supabase-guardrails/.test(String(h.command ?? "")) && /\bhook\s+cursor\b/.test(String(h.command ?? "")))) continue;
     list.push(...entries);
     changed = true;
   }
@@ -84,7 +85,9 @@ function mergeClaudeHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    const isOurs = (h: any): boolean => String(h.command ?? "").includes("supabase-guardrails");
+    // Our hooks all end in `hook claude`. The name alone is not enough: a project folder called
+    // `supabase-guardrails-demo` puts it into the path of the user's own hooks.
+    const isOurs = (h: any): boolean => /supabase-guardrails/.test(String(h.command ?? "")) && /\bhook\s+claude\b/.test(String(h.command ?? ""));
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       // Entries written by an older version get the new default matcher; edited matchers are kept.

@@ -140,6 +140,29 @@ describe("init", () => {
     expect(matcherAfterInit()).toEqual(["Write"]);
   });
 
+  it("does not take the user's hook for ours because the project folder has our name in it", () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "sbg-named-"));
+    const dir = path.join(parent, "supabase-guardrails-demo");
+    fs.cpSync(path.join(FIXTURES, "good"), dir, { recursive: true });
+    const settings = path.join(dir, ".claude", "settings.json");
+    const theirs = { matcher: "Write|Edit|MultiEdit", hooks: [{ type: "command", command: `${dir}/scripts/format.sh` }] };
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [theirs] } }));
+    fs.mkdirSync(path.join(dir, ".cursor"));
+    fs.writeFileSync(path.join(dir, ".cursor", "hooks.json"), JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: `${dir}/scripts/check.sh` }] } }));
+
+    expect(cli(["init", "--claude", "--cursor"], dir).code).toBe(0);
+
+    const post = JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUse;
+    expect(post[0]).toEqual(theirs);
+    expect(post).toHaveLength(2);
+    expect(post[1].matcher).toBe("Write|Edit|MultiEdit|Bash");
+    expect(post[1].hooks[0].command).toContain("hook claude");
+    const pre = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse;
+    expect(pre).toHaveLength(2);
+    expect(pre[1].command).toContain("hook cursor");
+  });
+
   it("keeps the user's own hook on its old matcher when it shares a group with ours", () => {
     const dir = copyFixture("good");
     const settings = path.join(dir, ".claude", "settings.json");

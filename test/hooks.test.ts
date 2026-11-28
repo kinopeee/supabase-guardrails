@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runHook } from "../src/hooks";
+import { searchSupabaseRoots } from "../src/project";
 import { effectiveCwd, possibleDirs } from "../src/shell";
 import { FIXTURES } from "./helpers";
 
@@ -527,6 +528,22 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
       fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
     });
     expect(out.decision).toBe("block");
+  });
+
+  it("does not call an old supabase folder new when the folder search was cut short", async () => {
+    // More folders than the search visits. Whether it reaches zz before the command depends on the
+    // order the file system lists them in; after the command it always does.
+    const zz = path.join(project, "zz", "supabase", "migrations");
+    fs.mkdirSync(zz, { recursive: true });
+    fs.writeFileSync(path.join(zz, "20240101000000_legacy.sql"), "create table public.legacy (id int);\n");
+    const fillers = Array.from({ length: 2100 }, (_, i) => path.join(project, `d${String(i).padStart(4, "0")}`));
+    for (const dir of fillers) fs.mkdirSync(dir);
+    expect(searchSupabaseRoots(project).cutShort).toBe(true);
+    const out = await bashThenPost("rm -rf d*", () => {
+      for (const dir of fillers) fs.rmdirSync(dir);
+    });
+    expect(searchSupabaseRoots(project)).toEqual({ roots: expect.arrayContaining([path.join(project, "zz")]), cutShort: false });
+    expect(out).toBeUndefined();
   });
 
   it("does not let a known problem in another project hide the same problem copied into this one", async () => {

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig as readConfigFile, type Config } from "./config";
-import { findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
+import { findSupabaseRoot, migrationFiles, searchSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
 import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
@@ -233,6 +233,8 @@ interface ShellSnapshot {
   files: Record<string, FileState>;
   /** The findings that were there before the command. */
   known: KnownFinding[];
+  /** The search for supabase folders stopped at its limit, so `dirs` may not hold all of them. */
+  searchCutShort?: boolean;
 }
 
 function watchedFiles(dirs: string[], migrationsOnly = false): Record<string, FileState> {
@@ -271,7 +273,8 @@ async function saveShellSnapshot(payload: any, root: string, cwd: string, comman
     // Every folder the command works in is watched, even when it has no supabase/ folder yet:
     // the command may create the first migration there. Supabase folders anywhere under the root
     // are watched too, because a command can name a file by path without entering its folder.
-    const dirs = new Set<string>([path.resolve(root), ...nestedSupabaseRoots(root)]);
+    const search = searchSupabaseRoots(root);
+    const dirs = new Set<string>([path.resolve(root), ...search.roots]);
     for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
@@ -279,7 +282,7 @@ async function saveShellSnapshot(payload: any, root: string, cwd: string, comman
     }
     const files = watchedFiles([...dirs]);
     const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f), f.severity, path.dirname(path.resolve(root, f.file))]);
-    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known };
+    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known, searchCutShort: search.cutShort };
     ensureStateDir();
     fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 0o600 });
   } catch (err) {
@@ -333,7 +336,11 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       // Search again for nested supabase folders: the command may have created one without a cd.
       // Only its migrations count as new: env files next to it were not recorded before the command,
       // so we cannot tell whether the command changed them.
-      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      // A supabase folder that the search finds only now was created by the command, unless either
+      // search stopped at its limit: then the folder may simply have been out of reach before, and
+      // its old findings must not be reported as new.
+      const search = searchSupabaseRoots(before.root);
+      const created = before.searchCutShort || search.cutShort ? [] : search.roots.filter((d) => !before.dirs.includes(d));
       const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
       // Changed, new and deleted files: deleting the migration that enabled RLS opens the table too.
       const changed = [...new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
@@ -380,7 +387,7 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       }
       const findings = fresh.filter((f) => f.severity !== "low").map((f) => ({ ...f, file: displayPath(before.root, f.file) }));
       const files = [...new Set(findings.map((f) => f.file))];
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed while the shell command ran)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig(root);
