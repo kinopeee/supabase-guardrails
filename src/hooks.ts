@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { findSupabaseRoot, migrationFiles, toPosix } from "./project";
+import { parseApplyPatch, type PatchedFile } from "./patch";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
 import { analyzeCommand, analyzeSqlText, decide, type Decision } from "./shell";
@@ -15,6 +16,8 @@ export type Dialect = "cursor" | "claude" | "devin";
 type Action =
   | { kind: "write"; filePath: string; content: string }
   | { kind: "postwrite"; filePath: string }
+  | { kind: "patchwrite"; files: PatchedFile[] }
+  | { kind: "patchpost"; files: PatchedFile[] }
   | { kind: "shell"; command: string; cwd?: string }
   | { kind: "sql"; tool: string; sql: string; migrationName?: string }
   | { kind: "none" };
@@ -74,124 +77,6 @@ function sqlToolName(name: string): "execute_sql" | "apply_migration" | undefine
 }
 
 
-function patchInputText(input: any): string | undefined {
-  for (const key of ["patch", "diff", "input", "content"]) {
-    if (typeof input[key] === "string") return input[key];
-  }
-  return undefined;
-}
-
-function cleanPatchPath(file: string): string {
-  return file.trim().replace(/^['"]|['"]$/g, "").replace(/^[ab]\//, "");
-}
-
-function applyOpenAiBody(current: string, body: string[]): string | undefined {
-  const original = current.split("\n");
-  const out: string[] = [];
-  let cursor = 0;
-  for (const raw of body) {
-    if (raw.startsWith("@@")) continue;
-    const marker = raw[0];
-    const text = raw.slice(1);
-    if (marker === "+") {
-      out.push(text);
-      continue;
-    }
-    if (marker !== " " && marker !== "-") continue;
-    const index = original.indexOf(text, cursor);
-    if (index < 0) return undefined;
-    out.push(...original.slice(cursor, index));
-    if (marker === " ") out.push(text);
-    cursor = index + 1;
-  }
-  out.push(...original.slice(cursor));
-  return out.join("\n");
-}
-
-function applyUnifiedBody(current: string, body: string[]): string | undefined {
-  const original = current.split("\n");
-  const out: string[] = [];
-  let cursor = 0;
-  let i = 0;
-  while (i < body.length) {
-    const hunk = body[i].match(/^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@/);
-    if (!hunk) {
-      i++;
-      continue;
-    }
-    const start = Math.max(0, Number(hunk[1]) - 1);
-    if (start < cursor) return undefined;
-    out.push(...original.slice(cursor, start));
-    cursor = start;
-    i++;
-    while (i < body.length && !body[i].startsWith("@@ ")) {
-      const raw = body[i];
-      const marker = raw[0];
-      const text = raw.slice(1);
-      if (marker === "\\") {
-        i++;
-        continue;
-      }
-      if (marker === "+") {
-        out.push(text);
-      } else if (marker === " " || marker === "-") {
-        if (original[cursor] !== text) return undefined;
-        if (marker === " ") out.push(text);
-        cursor++;
-      }
-      i++;
-    }
-  }
-  out.push(...original.slice(cursor));
-  return out.join("\n");
-}
-
-function parsePatchFiles(patch: string, root: string): Array<{ filePath: string; content?: string }> {
-  const lines = patch.split("\n");
-  const files: Array<{ filePath: string; content?: string }> = [];
-  if (patch.includes("*** Begin Patch")) {
-    for (let i = 0; i < lines.length; i++) {
-      const m = lines[i].match(/^\*\*\* (Add|Update) File: (.+)$/);
-      if (!m) continue;
-      const filePath = cleanPatchPath(m[2]);
-      const body: string[] = [];
-      while (++i < lines.length && !lines[i].startsWith("*** ")) body.push(lines[i]);
-      if (m[1] === "Add") {
-        files.push({ filePath, content: body.filter((l) => l.startsWith("+")).map((l) => l.slice(1)).join("\n") });
-      } else {
-        let current = "";
-        try {
-          current = fs.readFileSync(path.resolve(root, filePath), "utf8");
-        } catch {
-          current = "";
-        }
-        files.push({ filePath, content: applyOpenAiBody(current, body) });
-      }
-      i--;
-    }
-    return files;
-  }
-
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].startsWith("--- ")) continue;
-    const plus = lines[i + 1];
-    if (!plus?.startsWith("+++ ")) continue;
-    const filePath = cleanPatchPath(plus.slice(4));
-    if (filePath === "/dev/null") continue;
-    const body: string[] = [];
-    i += 2;
-    while (i < lines.length && !lines[i].startsWith("--- ")) body.push(lines[i++]);
-    let current = "";
-    try {
-      current = fs.readFileSync(path.resolve(root, filePath), "utf8");
-    } catch {
-      current = "";
-    }
-    files.push({ filePath, content: applyUnifiedBody(current, body) });
-    i--;
-  }
-  return files;
-}
 
 function normalize(payload: any, dialect: Dialect, root: string): Action {
   const event: string = payload.hook_event_name ?? "";
@@ -209,12 +94,11 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const filePath: string | undefined = input.file_path ?? input.path ?? input.target_file;
   const normalizedTool = tool.toLowerCase();
   if (normalizedTool === "apply_patch") {
-    const patch = patchInputText(input);
+    const patch = typeof input.patch === "string" ? input.patch : typeof input.diff === "string" ? input.diff : typeof input.input === "string" ? input.input : typeof input.content === "string" ? input.content : undefined;
     if (!patch) return { kind: "none" };
-    const file = parsePatchFiles(patch, root).find((f) => isCheckable(f.filePath));
-    if (!file) return { kind: "none" };
-    if (isPost) return { kind: "postwrite", filePath: file.filePath };
-    return file.content === undefined ? { kind: "none" } : { kind: "write", filePath: file.filePath, content: file.content };
+    const files = parseApplyPatch(patch, root).filter((f) => isCheckable(f.filePath));
+    if (files.length === 0) return { kind: "none" };
+    return isPost ? { kind: "patchpost", files } : { kind: "patchwrite", files };
   }
   if (["write", "edit", "multiedit", "multi_edit", "strreplace"].includes(normalizedTool) && filePath) {
     if (isPost) return { kind: "postwrite", filePath };
@@ -287,6 +171,29 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       if (!isCheckable(abs) || !fs.existsSync(abs)) return undefined;
       const findings = (await checkFile(abs, root, undefined)).filter((f) => f.severity !== "low");
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write" };
+    }
+    case "patchwrite": {
+      const findings: Finding[] = [];
+      const targets: string[] = [];
+      for (const file of action.files) {
+        if (file.content === undefined) continue;
+        const abs = path.resolve(root, file.filePath);
+        const config = loadConfig(path.dirname(abs), root);
+        findings.push(...(await checkFile(abs, root, file.content)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem));
+        targets.push(toPosix(path.relative(root, abs)));
+      }
+      return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target: targets.join(", "), what: "edit" };
+    }
+    case "patchpost": {
+      const findings: Finding[] = [];
+      const targets: string[] = [];
+      for (const file of action.files) {
+        const abs = path.resolve(root, file.filePath);
+        if (!fs.existsSync(abs)) continue;
+        findings.push(...(await checkFile(abs, root, undefined)).filter((f) => f.severity !== "low"));
+        targets.push(toPosix(path.relative(root, abs)));
+      }
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: targets.join(", "), what: "write" };
     }
     case "shell": {
       const cwd = action.cwd && path.isAbsolute(action.cwd) ? action.cwd : root;

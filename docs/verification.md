@@ -111,7 +111,7 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 126 tests on Node 22 in CI. The committed CLI and `hook devin` are smoke-tested on Node 18, 20 and 22:
+`npm test` runs 128 tests on Node 22 in CI. The committed CLI and `hook devin` are smoke-tested on Node 18, 20 and 22:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.

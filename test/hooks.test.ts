@@ -378,6 +378,35 @@ describe("Devin cloud hooks", () => {
     expect(out.reason).toContain("rls_disabled_in_public");
   });
 
+  it("checks every checkable file in a multi-file apply_patch payload", async () => {
+    const patch = `*** Begin Patch
+*** Add File: supabase/migrations/20240102000000_safe.sql
++${FIXED.replaceAll("\n", "\n+")}
+*** Add File: supabase/migrations/20240103000000_bad.sql
++${VULNERABLE.replaceAll("\n", "\n+")}
+*** End Patch
+`;
+    const r = await runHook(devin("apply_patch", { input: patch }), { hint: "devin" });
+    expect(JSON.parse(r.stdout).decision).toBe("block");
+  });
+
+  it("uses the apply_patch move destination", async () => {
+    const patch = `*** Begin Patch
+*** Update File: supabase/migrations/20240101000000_init.sql
+*** Move to: supabase/migrations/20240101000000_renamed.sql
+@@
+ );
+-alter table public.todos enable row level security;
++alter table public.todos disable row level security;
+ create policy "own todos" on public.todos for all to authenticated
+*** End Patch
+`;
+    const r = await runHook(devin("apply_patch", { input: patch }), { hint: "devin" });
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("20240101000000_renamed.sql");
+  });
+
   it("handles a lowercase PostToolUse write payload", async () => {
     const file = path.join(project, "supabase/migrations/20240102000000_bad.sql");
     fs.writeFileSync(file, "alter table public.todos disable row level security;\n");
