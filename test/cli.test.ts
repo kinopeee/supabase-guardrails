@@ -9,7 +9,7 @@ const CLI = path.join(__dirname, "..", "dist", "cli.cjs");
 
 function cli(args: string[], cwd: string, input?: string, env: Record<string, string> = {}) {
   const started = performance.now();
-  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, input, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", ...env } });
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, input, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", GITHUB_WORKSPACE: "", ...env } });
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, ms: performance.now() - started };
 }
 
