@@ -45,13 +45,16 @@ Watched files:
 
 Good to know:
 
-- **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file.
+- **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file. Finding the problem is certain. Fixing it is up to the agent.
+- **A failed command is handled the same way.** In a live session, `decision: "block"` from `PostToolUseFailure` reached the agent as a blocking error, just like `PostToolUse`.
 - **Problems that were already there are not reported**, even in a file the command edited or renamed. A command that touches no watched file, such as `npm test`, produces no output.
 - **A known problem that got worse is reported again.** For example, a view that runs with its owner's rights is a medium finding, and becomes high once a command enables RLS on the table it reads.
 - **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.
 - **Deleting a migration counts as a change.** If the deleted file was the one that enabled RLS, the table is reported.
 - **A rewrite that keeps the time and size is still noticed**, because the content hash differs. Files over 512 KB are compared by time and size only.
-- **A command started in the background may not be covered.** If Claude Code runs the hook as soon as the command starts, the files have not changed yet. We have not verified this in a live session.
+- **A command started in the background is mostly not covered.** Claude Code fires `PostToolUse` when a background command starts, not when it finishes. Only a change that is already on disk at that moment is found. In a live session the hook ran 0.15 s after `sleep 3 && sed -i ...` started. The file had not changed yet, so nothing was reported. This is true for any hook that looks at the result of a command, not only this one. `PreToolUse` checks are not affected.
+- **On a high finding the agent receives the message twice**: once as the reason for the block and once as added context.
+- **A file outside the project is shown with a relative path**, such as `../../tmp/app/supabase/migrations/x.sql`.
 - **A command that was denied gets no record**, because it never runs.
 - **A command that needs confirmation does get a record.** If the user lets it run, the files are checked afterwards like any other command.
 - **No `tool_use_id`, or no record, means no check.** The hook then prints nothing.
@@ -60,6 +63,33 @@ Good to know:
 - If the record cannot be written, the hook logs that to stderr and the command runs as usual.
 
 This is not set up for Cursor. Cursor's `postToolUse` can only add context, and Cursor's shell hook only runs for commands that match `supabase|psql|pgcli|migrations`.
+
+## Limits
+
+A hook gives the same answer for the same input, every time. A model does not, however good it is. That is why the hooks are useful even when the agent usually writes correct SQL. But the hooks are not equally strict everywhere:
+
+| What happens | How strict | Examples |
+| --- | --- | --- |
+| Stopped before it happens | Every time the hook runs. The agent's judgement is not involved. | File writes and edits, SQL inside a command, `supabase db reset --linked`, Supabase MCP calls |
+| Found after it happened | Every time the hook runs and has a record from before the command, for changes already on disk when it runs. Fixing it is up to the agent. | A migration or env file changed by `sed -i` or a script (Claude Code only) |
+| Not seen | Never found by the hooks. | See the list below |
+
+"Every time the hook runs" has one exception, on purpose: the hooks [fail open](#speed-and-failure-behavior). What you see depends on what went wrong:
+
+- **The checker crashes.** The action is allowed. Claude Code shows the error as a system message. Cursor only gets the error on stderr.
+- **The record from before a command cannot be written.** The command runs, a message is written to stderr, and the check after the command is skipped.
+- **The record is missing.** The check after the command is skipped and nothing is reported.
+
+The hooks do not see:
+
+- a file that a background command changes after the hook has run;
+- SQL that a script sends to the database itself, for example a Node script that uses a Postgres client;
+- changes made in the Supabase dashboard, or anything else that is not in your files;
+- a `supabase` folder more than three folders below the project root, unless the shell is already in that project or the command names it with `cd`, `pushd` or `git -C`.
+
+Because these gaps are known, they can be covered elsewhere. Run `supabase-guardrails check` in CI (see [ci.md](ci.md)) to catch files the hooks missed, and use Supabase's Security Advisor for the real database.
+
+**False positives on command text.** Commands are matched as text. A command that only mentions a dangerous command is treated as if it ran it. For example, a script that writes a test file containing the words `supabase db reset --linked` is denied. This happened 3 times in 224 logged hook calls while developing this project, which handles such strings far more often than an app does. If it happens to you, write the file with the agent's file tool instead of the shell.
 
 ## What the agent sees
 
@@ -114,4 +144,4 @@ Things we ran into while testing:
 - `PostToolUse` and `PostToolUseFailure` for `Bash` re-check the files the command changed, and add `decision: "block"` on a high finding (see [Files changed by a shell command](#files-changed-by-a-shell-command)).
 - `init` adds `Bash` to the `PostToolUse` matcher and adds a `PostToolUseFailure` hook for `Bash`. If your `.claude/settings.json` was written by an older version, run `init` again: the default matcher is updated, the missing event is added, and a matcher you edited yourself is left alone.
 
-The Claude Code integration was verified by replaying payloads in the documented format through the same code path (see [verification](verification.md#claude-code)). It was not run against a live Claude Code session.
+The shell command checks were run in a live Claude Code session (see [verification](verification.md#claude-code)). Denying a file write and the MCP checks were verified by replaying payloads in the documented format through the same code path, not in a live session.
