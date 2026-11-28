@@ -52,7 +52,7 @@ Good to know:
 - **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.
 - **Deleting a migration counts as a change.** If the deleted file was the one that enabled RLS, the table is reported.
 - **A rewrite that keeps the time and size is still noticed**, because the content hash differs. Files over 512 KB are compared by time and size only.
-- **A command started in the background is not covered.** Claude Code fires `PostToolUse` when a background command starts, not when it finishes. In a live session the hook ran 0.15 s after `sleep 3 && sed -i ...` started. The file had not changed yet, so nothing was reported. This is true for any hook that looks at the result of a command, not only this one. `PreToolUse` checks are not affected.
+- **A command started in the background is mostly not covered.** Claude Code fires `PostToolUse` when a background command starts, not when it finishes. Only a change that is already on disk at that moment is found. In a live session the hook ran 0.15 s after `sleep 3 && sed -i ...` started. The file had not changed yet, so nothing was reported. This is true for any hook that looks at the result of a command, not only this one. `PreToolUse` checks are not affected.
 - **On a high finding the agent receives the message twice**: once as the reason for the block and once as added context.
 - **A file outside the project is shown with a relative path**, such as `../../tmp/app/supabase/migrations/x.sql`.
 - **A command that was denied gets no record**, because it never runs.
@@ -70,20 +70,22 @@ A hook gives the same answer for the same input, every time. A model does not, h
 
 | What happens | How strict | Examples |
 | --- | --- | --- |
-| Stopped before it happens | Always. The agent's judgement is not involved. | File writes and edits, SQL inside a command, `supabase db reset --linked`, Supabase MCP calls |
-| Found after it happened | Finding it is certain. Fixing it is up to the agent. | A migration or env file changed by `sed -i` or a script (Claude Code only) |
+| Stopped before it happens | Every time the hook runs. The agent's judgement is not involved. | File writes and edits, SQL inside a command, `supabase db reset --linked`, Supabase MCP calls |
+| Found after it happened | Every time the hook runs and has a record from before the command. Fixing it is up to the agent. | A migration or env file changed by `sed -i` or a script (Claude Code only) |
 | Not seen | Never found by the hooks. | See the list below |
+
+"Every time the hook runs" has one exception, on purpose: the hooks [fail open](#speed-and-failure-behavior). If the checker crashes, or the record from before a command is missing or could not be written, the action is allowed and nothing is reported.
 
 The hooks do not see:
 
-- a file changed by a command that runs in the background;
+- a file that a background command changes after it has started;
 - SQL that a script sends to the database itself, for example a Node script that uses a Postgres client;
 - changes made in the Supabase dashboard, or anything else that is not in your files;
-- a `supabase` folder more than three folders below the project root, unless the command enters it with `cd`.
+- a `supabase` folder more than three folders below the project root, unless the shell is already in that project or the command enters it with `cd`.
 
 Because these gaps are known, they can be covered elsewhere. Run `supabase-guardrails check` in CI (see [ci.md](ci.md)) to catch files the hooks missed, and use Supabase's Security Advisor for the real database.
 
-**False positives on command text.** Commands are matched as text. A command that only mentions a dangerous command is treated as if it ran it. For example, a script that writes a test file containing the words `supabase db reset --linked` is denied. This happened 3 times in 224 hook calls while developing this project, which handles such strings far more often than an app does. If it happens to you, write the file with the agent's file tool instead of the shell.
+**False positives on command text.** Commands are matched as text. A command that only mentions a dangerous command is treated as if it ran it. For example, a script that writes a test file containing the words `supabase db reset --linked` is denied. This happened 3 times in 224 logged hook calls while developing this project, which handles such strings far more often than an app does. If it happens to you, write the file with the agent's file tool instead of the shell.
 
 ## What the agent sees
 

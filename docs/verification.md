@@ -147,13 +147,13 @@ The Claude Code output format was implemented from the hooks documentation and t
 What this shows:
 
 - `decision: "block"` reaches the agent from both `PostToolUse` and `PostToolUseFailure`.
-- **Background commands are a gap.** Claude Code fires `PostToolUse` when a background command starts. Any hook that looks at the result of a command has this limit. `PreToolUse` checks do not. This was observed once, on the version above.
+- **Background commands are a gap.** Claude Code fires `PostToolUse` when a background command starts. A change made after that moment is not seen. A change already on disk when the hook runs would still be compared, but this was not tested. Any hook that looks at the result of a command has this limit. `PreToolUse` checks do not. This was observed once, on the version above.
 - On a high finding the agent received the same message twice, as the block reason and as added context.
 - The file was outside the project, so its path was shown as `../../../../private/tmp/...`.
 
 ### Live session: the hook log
 
-The same session logged every hook call with `--log`: 224 calls in about four hours of work on this repository.
+The same session logged its hook calls with `--log`: 224 entries in about four hours of work on this repository. The log has one entry per checked call. Calls for a tool the checker does not handle, and duplicate calls for the same `tool_use_id`, return early and are not logged, so the number of invocations may be higher.
 
 | Result | Calls |
 | --- | --- |
