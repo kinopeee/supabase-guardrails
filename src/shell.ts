@@ -85,11 +85,19 @@ export async function analyzeSqlText(
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
 
-/** Every directory a command works in, in order: the starting one, then each `cd` target. */
-export function visitedDirs(command: string, cwd: string): string[] {
+const CD_STRICT = /(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+/** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
+const CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
+
+/**
+ * Every directory a command works in, in order: the starting one, then each `cd` target.
+ * `loose` also follows forms whose effect ends with a subshell; use it to decide what to watch,
+ * not to resolve the paths in the rest of the command.
+ */
+export function visitedDirs(command: string, cwd: string, loose = false): string[] {
   const dirs = [cwd];
   let dir = cwd;
-  for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
+  for (const m of command.matchAll(loose ? CD_LOOSE : CD_STRICT)) {
     const target = m[1].replace(/^["']|["']$/g, "");
     if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
     dir = path.resolve(dir, target);

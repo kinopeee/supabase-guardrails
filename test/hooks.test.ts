@@ -442,6 +442,79 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(out.reason).toContain("apps/web/supabase/migrations/20240102000000_messages.sql");
   });
 
+  it("watches a nested supabase folder when the command names the file by path and never enters the folder", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(app, "supabase"));
+    const file = path.join(app, "supabase", "migrations", "20240101000000_init.sql");
+    const out = await bashThenPost("python3 rewrite.py apps/web", () =>
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("enable row level security", "disable row level security")),
+    );
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/web/supabase/migrations/20240101000000_init.sql");
+  });
+
+  it.each([
+    ["on its own line", "set -e\ncd apps/web\npython3 setup.py"],
+    ["in a subshell", "(cd apps/web && python3 setup.py)"],
+    ["with pushd", "pushd apps/web && python3 setup.py && popd"],
+    ["with git -C", "git -C apps/web pull"],
+  ])("follows a directory change %s", async (_name, command) => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    const out = await bashThenPost(command, () => {
+      fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
+    });
+    expect(out.decision).toBe("block");
+  });
+
+  it("does not report old problems as new when a migration is renamed", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("git mv a b", () => fs.renameSync(migration("20240101500000_old.sql"), migration("20240101500001_old.sql")));
+    expect(out).toBeUndefined();
+  });
+
+  it("still reports a new problem added to a file while it is renamed", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("python3 rename_and_edit.py", () => {
+      fs.rmSync(migration("20240101500000_old.sql"));
+      fs.writeFileSync(migration("20240101500001_old.sql"), `create table public.legacy (id int);\n${VULNERABLE}`);
+    });
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("public.messages");
+    expect(out.reason).not.toContain("public.legacy");
+  });
+
+  it("notices a rewrite that keeps the size and the modification time", async () => {
+    const file = migration("20240101000000_init.sql");
+    // A whole-second timestamp, so restoring it gives exactly the same mtime on every filesystem.
+    const stamp = new Date(1_700_000_000_000);
+    fs.utimesSync(file, stamp, stamp);
+    const st = fs.statSync(file);
+    const out = await bashThenPost("cp -p backup.sql supabase/migrations/20240101000000_init.sql", () => {
+      const text = fs.readFileSync(file, "utf8").replace("enable row level security", "disable row level security").replace("  id bigint", " id bigint");
+      fs.writeFileSync(file, text);
+      fs.utimesSync(file, stamp, stamp);
+      expect(fs.statSync(file).size).toBe(st.size);
+      expect(fs.statSync(file).mtimeMs).toBe(st.mtimeMs);
+    });
+    expect(out.decision).toBe("block");
+  });
+
+  it("uses the project's config when the shell is in a directory outside the project", async () => {
+    fs.writeFileSync(path.join(project, "supabase-guardrails.json"), JSON.stringify({ failOn: "medium" }));
+    const payload = JSON.stringify({
+      cwd: path.dirname(project),
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `rm ${project}/supabase/migrations/20240101000000_init.sql` },
+      tool_use_id: "toolu_bash_outside",
+    });
+    // With the default config this medium finding would only ask.
+    expect(JSON.parse((await runHook(payload)).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
   it("records nothing for Cursor shell calls, which have no post-command check", async () => {
     await runHook(cursorShell("python3 gen.py"));
     const state = path.join(project, ".state");

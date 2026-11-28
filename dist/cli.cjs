@@ -3391,6 +3391,28 @@ function findSupabaseRoot(dir, stopAt) {
     d = path3.dirname(d);
   }
 }
+function nestedSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
+  const out = [];
+  let seen = 0;
+  const visit = (dir, depth) => {
+    if (++seen > maxDirs) return;
+    let entries = [];
+    try {
+      entries = fs2.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const sub = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    if (sub.includes("supabase")) out.push(dir);
+    if (depth >= maxDepth) return;
+    for (const name of sub) {
+      if (SKIP_DIRS.has(name) || name.startsWith(".") || name === "supabase") continue;
+      visit(path3.join(dir, name), depth + 1);
+    }
+  };
+  visit(path3.resolve(root), 0);
+  return out;
+}
 function listDir(dir) {
   try {
     return fs2.readdirSync(dir);
@@ -5121,10 +5143,12 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-function visitedDirs(command, cwd) {
+var CD_STRICT = /(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+var CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
+function visitedDirs(command, cwd, loose = false) {
   const dirs = [cwd];
   let dir = cwd;
-  for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
+  for (const m of command.matchAll(loose ? CD_LOOSE : CD_STRICT)) {
     const target = m[1].replace(/^["']|["']$/g, "");
     if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
     dir = path6.resolve(dir, target);
@@ -5293,12 +5317,17 @@ async function checkFile(abs, root, content) {
   const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, overrides, onlyFiles: /* @__PURE__ */ new Set([abs]) });
   return activeFindings(res.findings);
 }
+function configFor(dir, root) {
+  const rel = path7.relative(root, dir);
+  const inside = rel === "" || !rel.startsWith("..") && !path7.isAbsolute(rel);
+  return inside ? loadConfig(dir, root) : loadConfig(root, root);
+}
 async function checkWatchedFiles(files, root) {
   const byDir = /* @__PURE__ */ new Map();
   for (const f of files) byDir.set(path7.dirname(f), [...byDir.get(path7.dirname(f)) ?? [], f]);
   const out = [];
   for (const [dir, group] of byDir) {
-    const config = loadConfig(dir, root);
+    const config = configFor(dir, root);
     const wanted = group.filter((f) => !isIgnoredPath(f, config));
     if (wanted.length === 0) continue;
     const sqlFiles = wanted.filter((f) => f.endsWith(".sql"));
@@ -5316,7 +5345,16 @@ function stateDir() {
 function ensureStateDir() {
   const dir = stateDir();
   fs6.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!process.env.SUPABASE_GUARDRAILS_STATE_DIR && typeof process.getuid === "function") {
+    const st = fs6.lstatSync(dir);
+    if (!st.isDirectory() || st.uid !== process.getuid()) throw new Error(`${dir} is not owned by the current user`);
+    if (st.mode & 63) fs6.chmodSync(dir, 448);
+  }
   return dir;
+}
+var MAX_HASHED_BYTES = 512 * 1024;
+function findingKey(f) {
+  return `${f.ruleId}\0${f.message}`;
 }
 function watchedFiles(dirs) {
   const out = {};
@@ -5330,7 +5368,9 @@ function watchedFiles(dirs) {
     for (const f of files) {
       try {
         const st = fs6.statSync(f);
-        if (st.isFile()) out[f] = [st.mtimeMs, st.size];
+        if (!st.isFile()) continue;
+        const sha1 = st.size <= MAX_HASHED_BYTES ? (0, import_node_crypto2.createHash)("sha1").update(fs6.readFileSync(f)).digest("hex") : "";
+        out[f] = [st.mtimeMs, st.size, sha1];
       } catch {
       }
     }
@@ -5343,14 +5383,14 @@ function snapshotPath(toolUseId) {
 async function saveShellSnapshot(payload, root, cwd, command) {
   if (!payload.tool_use_id) return;
   try {
-    const dirs = /* @__PURE__ */ new Set([path7.resolve(root)]);
-    for (const start of [cwd, ...visitedDirs(command.replace(/\\\n/g, " "), cwd)]) {
+    const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...nestedSupabaseRoots(root)]);
+    for (const start of [cwd, ...visitedDirs(command.replace(/\\\n/g, " "), cwd, true)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
       if (sb) dirs.add(sb);
     }
     const files = watchedFiles([...dirs]);
-    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => f.fingerprint);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f)]);
     const snapshot = { root, dirs: [...dirs], files, known };
     ensureStateDir();
     fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
@@ -5388,7 +5428,7 @@ async function evaluate(action, root, payload) {
     }
     case "shell": {
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
-      const config = loadConfig(cwd, root);
+      const config = configFor(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
@@ -5401,14 +5441,28 @@ async function evaluate(action, root, payload) {
       const after = watchedFiles(before.dirs);
       const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
-        const now = after[f];
-        return !was || !now || was[0] !== now[0] || was[1] !== now[1];
+        const now2 = after[f];
+        return !was || !now2 || was[0] !== now2[0] || was[1] !== now2[1] || was[2] !== now2[2];
       });
       if (changed.length === 0) return void 0;
       const touched = new Set(changed.map((f) => path7.dirname(f)));
-      const known = new Set(before.known ?? []);
       const recheck = Object.keys(after).filter((f) => touched.has(path7.dirname(f)));
-      const findings = (await checkWatchedFiles(recheck, before.root)).filter((f) => f.severity !== "low" && !known.has(f.fingerprint));
+      const now = await checkWatchedFiles(recheck, before.root);
+      const knownPrints = new Set((before.known ?? []).map((k) => k[0]));
+      const unmatched = /* @__PURE__ */ new Map();
+      for (const [, key2] of before.known ?? []) unmatched.set(key2, (unmatched.get(key2) ?? 0) + 1);
+      const fresh = [];
+      for (const f of now) {
+        if (!knownPrints.has(f.fingerprint)) continue;
+        unmatched.set(findingKey(f), (unmatched.get(findingKey(f)) ?? 0) - 1);
+      }
+      for (const f of now) {
+        if (knownPrints.has(f.fingerprint)) continue;
+        const left = unmatched.get(findingKey(f)) ?? 0;
+        if (left > 0) unmatched.set(findingKey(f), left - 1);
+        else fresh.push(f);
+      }
+      const findings = fresh.filter((f) => f.severity !== "low");
       const files = [...new Set(findings.map((f) => f.file))];
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }

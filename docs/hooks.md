@@ -7,7 +7,7 @@ The hooks run `supabase-guardrails hook cursor|claude`. That command reads the h
 | Agent action | Cursor event | Claude Code event | Result on a high finding |
 | --- | --- | --- | --- |
 | Write or edit a `.sql`, `.env*` or code file | `preToolUse` (`Write`) | `PreToolUse` (`Write`, `Edit`, `MultiEdit`) | write is denied |
-| Same file after it was written | `postToolUse` | `PostToolUse` | medium/low findings are added to the agent's context |
+| Same file after it was written | `postToolUse` | `PostToolUse` | medium findings are added to the agent's context |
 | Shell command (`supabase`, `psql`, `pgcli`, writes into `supabase/migrations`) | `beforeShellExecution` | `PreToolUse` (`Bash`) | command is denied; deleting a migration asks |
 | Migration or root `.env*` file changed by a shell command (`sed -i`, `python`, ...) | not checked | `PostToolUse` and `PostToolUseFailure` (`Bash`) | the agent is told to fix the file (`decision: "block"`) |
 | Supabase MCP `execute_sql` / `apply_migration` | `preToolUse` (`MCP:...`) | `PreToolUse` (`mcp__...`) | call is denied |
@@ -32,22 +32,24 @@ python3 scripts/set_env.py
 
 The command text does not say what the file will contain afterwards. So in Claude Code the checker compares the files before and after the command:
 
-1. **Before the command** (`PreToolUse` for `Bash`), it records the modification time and size of every watched file, and the findings that already exist in them. The record is stored under the call's `tool_use_id`.
+1. **Before the command** (`PreToolUse` for `Bash`), it records the modification time, size and a content hash of every watched file, and the findings that already exist in them. The record is stored under the call's `tool_use_id`.
 2. **After the command**, it looks at the same files again. Claude Code fires `PostToolUse` when the command succeeded and `PostToolUseFailure` when it exited with a non-zero code. Both run the same check, because a failed command such as `sed -i ... && false` has still changed the file. If a file changed, is new, or was deleted, the files in that folder are checked again, and only findings that were not there before are reported.
 3. **On a high finding** it returns `decision: "block"` with the fix. Medium findings are added to the agent's context. Low findings are not reported.
 
 Watched files:
 
-- `supabase/migrations/*.sql`. The `supabase` folder is searched from the project root, from the shell's current directory, and from every directory the command enters with `cd`.
+- `supabase/migrations/*.sql`. The `supabase` folder is searched in the project root and up to three folders below it (for example `apps/web/supabase`), from the shell's current directory, and from every directory the command enters with `cd`, `pushd` or `git -C`.
 - `.env` and `.env.*` in those same directories, and next to the `supabase` folder.
 - A directory without a `supabase` folder is watched too, so the first migration a command creates there is checked.
 
 Good to know:
 
 - **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file.
-- **Problems that were already there are not reported**, even in a file the command edited. A command that touches no watched file, such as `npm test`, produces no output.
+- **Problems that were already there are not reported**, even in a file the command edited or renamed. A command that touches no watched file, such as `npm test`, produces no output.
 - **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.
 - **Deleting a migration counts as a change.** If the deleted file was the one that enabled RLS, the table is reported.
+- **A rewrite that keeps the time and size is still noticed**, because the content hash differs. Files over 512 KB are compared by time and size only.
+- **A command started in the background may not be covered.** If Claude Code runs the hook as soon as the command starts, the files have not changed yet. We have not verified this in a live session.
 - **A command that was denied gets no record**, because it never runs.
 - **A command that needs confirmation does get a record.** If the user lets it run, the files are checked afterwards like any other command.
 - **No `tool_use_id`, or no record, means no check.** The hook then prints nothing.
