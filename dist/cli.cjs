@@ -3120,21 +3120,62 @@ var DEFAULT_BASELINE_FILE = ".supabase-guardrails-baseline.json";
 function defaultConfig(dir) {
   return { ignorePaths: [], rules: {}, failOn: "high", baseline: DEFAULT_BASELINE_FILE, dir };
 }
-function loadConfig(start, stopAt) {
+var SEVERITIES = ["high", "medium", "low"];
+function readConfig(file, dir, onProblem) {
+  const strict = [];
+  const report = (what, fallback) => {
+    if (onProblem) onProblem(`${what} ${fallback}`);
+    else strict.push(what);
+  };
+  const stopIfStrict = () => {
+    if (strict.length > 0) throw new Error(strict.join("\n"));
+  };
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    report(`${file} could not be read (${err?.message ?? String(err)}).`, "The default settings are used.");
+    stopIfStrict();
+    return defaultConfig(dir);
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    report(`${file} must contain a JSON object.`, "The default settings are used.");
+    stopIfStrict();
+    return defaultConfig(dir);
+  }
+  const drop = (key2, expected) => {
+    report(`${file}: "${key2}" must be ${expected}.`, "The default is used for it.");
+    raw = { ...raw };
+    delete raw[key2];
+  };
+  const isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (raw.failOn !== void 0 && !SEVERITIES.includes(raw.failOn)) drop("failOn", `"high", "medium" or "low"`);
+  if (raw.ignorePaths !== void 0 && !isStrings(raw.ignorePaths)) drop("ignorePaths", "a list of strings");
+  if (raw.rules !== void 0 && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+  for (const [rule, level] of Object.entries(raw.rules ?? {})) {
+    if (SEVERITIES.includes(level) || level === "off") continue;
+    report(`${file}: rule "${rule}" must be "high", "medium", "low" or "off".`, "The rule's own severity is used.");
+    raw = { ...raw, rules: { ...raw.rules } };
+    delete raw.rules[rule];
+  }
+  if (raw.baseline !== void 0 && typeof raw.baseline !== "string") drop("baseline", "a file name");
+  if (raw.supabase !== void 0 && typeof raw.supabase !== "boolean") drop("supabase", "true or false");
+  if (raw.exposedSchemas !== void 0 && !isStrings(raw.exposedSchemas)) drop("exposedSchemas", "a list of strings");
+  stopIfStrict();
+  return {
+    ...defaultConfig(dir),
+    ...raw,
+    ignorePaths: raw.ignorePaths ?? [],
+    rules: raw.rules ?? {},
+    dir
+  };
+}
+function loadConfig(start, stopAt, onProblem) {
   let dir = path.resolve(start);
   const stop = stopAt ? path.resolve(stopAt) : path.parse(dir).root;
   for (; ; ) {
     const file = path.join(dir, CONFIG_FILE);
-    if (fs.existsSync(file)) {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-      return {
-        ...defaultConfig(dir),
-        ...raw,
-        ignorePaths: raw.ignorePaths ?? [],
-        rules: raw.rules ?? {},
-        dir
-      };
-    }
+    if (fs.existsSync(file)) return readConfig(file, dir, onProblem);
     if (dir === stop || path.dirname(dir) === dir) break;
     dir = path.dirname(dir);
   }
@@ -3391,7 +3432,7 @@ function findSupabaseRoot(dir, stopAt) {
     d = path3.dirname(d);
   }
 }
-function nestedSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
+function searchSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
   const out = [];
   let seen = 0;
   const visit = (dir, depth) => {
@@ -3411,7 +3452,7 @@ function nestedSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
     }
   };
   visit(path3.resolve(root), 0);
-  return out;
+  return { roots: out, cutShort: seen > maxDirs };
 }
 function listDir(dir) {
   try {
@@ -5115,18 +5156,33 @@ function extractSql(command, cwd) {
   }
   return out.filter((s) => SQL_KEYWORDS.test(s));
 }
+function supabaseProjectDir(dir) {
+  let d = path6.resolve(dir);
+  for (; ; ) {
+    if (isSupabaseProject(d)) return d;
+    const up = path6.dirname(d);
+    if (up === d) return void 0;
+    d = up;
+  }
+}
 async function analyzeSqlText(sql, cwd, config, mode) {
   if (mode.kind === "adhoc") {
-    const virtual2 = path6.join(cwd, "__guardrails_adhoc__.sql");
+    const project = supabaseProjectDir(cwd) ?? cwd;
+    const sbDir = path6.join(project, "supabase");
+    const virtual2 = path6.join(fs5.existsSync(sbDir) ? sbDir : project, "__guardrails_adhoc__.sql");
     const res2 = await runCheck({
-      cwd,
+      cwd: project,
       sqlFiles: [],
       otherFiles: [],
       config: { ...config, ignorePaths: [] },
       overrides: /* @__PURE__ */ new Map([[virtual2, sql]]),
       onlyFiles: /* @__PURE__ */ new Set([virtual2]),
       adhocFiles: /* @__PURE__ */ new Set([virtual2]),
-      useBaseline: false
+      useBaseline: false,
+      // The SQL runs against a database directly, and that may be the hosted one (`psql "$DATABASE_URL"`,
+      // MCP execute_sql). `[api] enabled = false` in the local config.toml says nothing about it, so it
+      // does not lower the findings here, the same as before `supabase db push`.
+      remoteTarget: true
     });
     return res2.findings.map((f) => ({ ...f, file: mode.label }));
   }
@@ -5143,18 +5199,19 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-var CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
+var CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(--[ \t]+)?`;
 var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
-function cdTarget(raw) {
-  const target = raw.replace(/^["']|["']$/g, "");
-  return target === "-" || target.startsWith("~") || target.includes("$") ? void 0 : target;
+function cdTarget(m) {
+  const target = m[2].replace(/^["']|["']$/g, "");
+  if (target === "-" || !m[1] && /^(?:-[LPe@]*|--)$/.test(target)) return void 0;
+  return target.startsWith("~") || target.includes("$") ? void 0 : target;
 }
 function visitedDirs(command, cwd) {
   const dirs = [cwd];
   let dir = cwd;
   for (const m of command.matchAll(CD_STRICT)) {
-    const target = cdTarget(m[1]);
+    const target = cdTarget(m);
     if (target === void 0) continue;
     dir = path6.resolve(dir, target);
     dirs.push(dir);
@@ -5162,7 +5219,7 @@ function visitedDirs(command, cwd) {
   return dirs;
 }
 function possibleDirs(command, cwd, max = 64) {
-  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t) => t !== void 0);
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m)).filter((t) => t !== void 0);
   const dirs = /* @__PURE__ */ new Set([cwd]);
   let chain = cwd;
   for (const target of targets) {
@@ -5185,10 +5242,23 @@ function effectiveCwd(command, cwd) {
   const dirs = visitedDirs(command, cwd);
   return dirs[dirs.length - 1];
 }
+var OPERATION = /(?:^|&&|;|\||\n|\(|\{)\s*(?:\w+=\S*\s+)*(?:(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*|(?:pnpm|yarn)\s+(?:dlx\s+|exec\s+)?|sudo\s+)?(?:psql|pgcli|supabase)(?![\w./-])/;
+function operationCwd(command, cwd) {
+  const unquoted = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => " ".repeat(q.length));
+  const at = unquoted.search(OPERATION);
+  if (at < 0) return effectiveCwd(command, cwd);
+  let dir = cwd;
+  for (const m of command.matchAll(CD_STRICT)) {
+    if ((m.index ?? 0) >= at) break;
+    const target = cdTarget(m);
+    if (target !== void 0) dir = path6.resolve(dir, target);
+  }
+  return dir;
+}
 async function analyzeCommand(command, hookCwd, config) {
   const findings = [];
   const cmd = command.replace(/\\\n/g, " ");
-  const cwd = effectiveCwd(cmd, hookCwd);
+  const cwd = operationCwd(cmd, hookCwd);
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+reset\b/.test(cmd) && /--(linked|db-url)\b/.test(cmd)) {
     findings.push(
       commandFinding(
@@ -5321,11 +5391,20 @@ function projectRoot(payload, filePath) {
   }
   return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
 }
+var configProblems = /* @__PURE__ */ new Set();
+function loadConfig2(start, stopAt) {
+  return loadConfig(start, stopAt, (problem) => configProblems.add(problem));
+}
+function displayPath(root, file) {
+  const abs = path7.resolve(root, file);
+  const rel = path7.relative(root, abs);
+  return toPosix(rel === "" || rel.startsWith("..") || path7.isAbsolute(rel) ? abs : rel);
+}
 function isCheckable(file) {
   return file.endsWith(".sql") || isEnvFile(file) || isCodeFile(file);
 }
 async function checkFile(abs, root, content) {
-  const config = loadConfig(path7.dirname(abs), root);
+  const config = loadConfig2(path7.dirname(abs), root);
   if (isIgnoredPath(abs, config)) return [];
   const overrides = content === void 0 ? void 0 : /* @__PURE__ */ new Map([[abs, content]]);
   const sqlFiles = [];
@@ -5345,7 +5424,7 @@ async function checkFile(abs, root, content) {
 function configFor(dir, root) {
   const rel = path7.relative(root, dir);
   const inside = rel === "" || !rel.startsWith("..") && !path7.isAbsolute(rel);
-  return inside ? loadConfig(dir, root) : loadConfig(root, root);
+  return inside ? loadConfig2(dir, root) : loadConfig2(root, root);
 }
 async function checkWatchedFiles(files, root) {
   const byDir = /* @__PURE__ */ new Map();
@@ -5409,7 +5488,8 @@ function snapshotPath(toolUseId) {
 async function saveShellSnapshot(payload, root, cwd, command) {
   if (!payload.tool_use_id) return;
   try {
-    const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...nestedSupabaseRoots(root)]);
+    const search = searchSupabaseRoots(root);
+    const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...search.roots]);
     for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
@@ -5417,7 +5497,7 @@ async function saveShellSnapshot(payload, root, cwd, command) {
     }
     const files = watchedFiles([...dirs]);
     const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity, path7.dirname(path7.resolve(root, f.file))]);
-    const snapshot = { root, dirs: [...dirs], files, known };
+    const snapshot = { root, dirs: [...dirs], files, known, searchCutShort: search.cutShort };
     ensureStateDir();
     fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
   } catch (err) {
@@ -5441,20 +5521,20 @@ async function evaluate(action, root, payload) {
     case "write": {
       const abs = path7.resolve(root, action.filePath);
       if (!isCheckable(abs)) return void 0;
-      const config = loadConfig(path7.dirname(abs), root);
+      const config = loadConfig2(path7.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path7.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: displayPath(root, abs), what: payload.tool_name === "Write" ? "write" : "edit" };
     }
     case "postwrite": {
       const abs = path7.resolve(root, action.filePath);
       if (!isCheckable(abs) || !fs6.existsSync(abs)) return void 0;
       const findings = (await checkFile(abs, root, void 0)).filter((f) => f.severity !== "low");
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path7.relative(root, abs)), what: "write" };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: displayPath(root, abs), what: "write" };
     }
     case "shell": {
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
-      const config = configFor(cwd, root);
+      const config = configFor(operationCwd(action.command.replace(/\\\n/g, " "), cwd), root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
@@ -5464,7 +5544,8 @@ async function evaluate(action, root, payload) {
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return void 0;
-      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      const search = searchSupabaseRoots(before.root);
+      const created = before.searchCutShort || search.cutShort ? [] : search.roots.filter((d) => !before.dirs.includes(d));
       const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
       const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
@@ -5497,12 +5578,12 @@ async function evaluate(action, root, payload) {
         if (i >= 0) ranks.splice(i, 1);
         else fresh.push(f);
       }
-      const findings = fresh.filter((f) => f.severity !== "low");
+      const findings = fresh.filter((f) => f.severity !== "low").map((f) => ({ ...f, file: displayPath(before.root, f.file) }));
       const files = [...new Set(findings.map((f) => f.file))];
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed while the shell command ran)`, what: "write", showFile: true };
     }
     case "sql": {
-      const config = loadConfig(root);
+      const config = loadConfig2(root);
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
       const sbRoot = findSupabaseRoot(root, root);
       const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, config, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, config, { kind: "adhoc", label });
@@ -5555,9 +5636,8 @@ function render(dialect, event, outcome) {
     const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
     const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
-    const out = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
-    if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
-    return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
+    const out = hasHigh ? { decision: "block", reason: msg } : { hookSpecificOutput: { hookEventName, additionalContext: msg } };
+    return { stdout: JSON.stringify(out), exitCode: 0, decision: hasHigh ? "block" : "context" };
   }
   const action = outcome.decision === "deny" ? "blocked" : "warning";
   const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what });
@@ -5582,6 +5662,15 @@ function render(dialect, event, outcome) {
     decision: outcome.decision
   };
 }
+function withConfigProblems(result, dialect) {
+  if (configProblems.size === 0) return result;
+  const message = `supabase-guardrails: ${[...configProblems].join(" ")}`;
+  process.stderr.write(`${message}
+`);
+  if (dialect === "cursor") return result;
+  const out = result.stdout ? JSON.parse(result.stdout) : {};
+  return { ...result, stdout: JSON.stringify({ ...out, systemMessage: message }) };
+}
 function failOpen(dialect, event, err) {
   const message = `supabase-guardrails hook error (the action was allowed): ${err?.message ?? String(err)}`;
   process.stderr.write(`${message}
@@ -5602,6 +5691,7 @@ function log(file, entry) {
 }
 async function runHook(stdin, opts = {}) {
   const started = performance.now();
+  configProblems.clear();
   let payload = {};
   let dialect = opts.hint === "cursor" ? "cursor" : "claude";
   let event = "";
@@ -5618,7 +5708,7 @@ async function runHook(stdin, opts = {}) {
       return render(dialect, event, void 0);
     }
     const outcome = await evaluate(action, root, payload);
-    const result = render(dialect, event, outcome);
+    const result = withConfigProblems(render(dialect, event, outcome), dialect);
     log(opts.logFile, {
       dialect,
       event,
@@ -5626,6 +5716,7 @@ async function runHook(stdin, opts = {}) {
       target: outcome?.target,
       decision: result.decision,
       rules: outcome?.findings.map((f) => `${f.severity}:${f.ruleId}`) ?? [],
+      ...configProblems.size ? { configProblems: [...configProblems] } : {},
       ms: Math.round(performance.now() - started)
     });
     return result;
@@ -5692,6 +5783,11 @@ function claudeHooksConfig(launcher) {
     }
   };
 }
+function isOurHook(h, wanted) {
+  const command = String(h?.command ?? "");
+  if (wanted !== void 0 && command === wanted) return true;
+  return /(?:^|[\s/"'=])supabase-guardrails(?=$|[\s/"'@])/.test(command) && /(?:^|\s)["']?hook["']?(?=\s|$)/.test(command);
+}
 function mergeCursorHooks(file, launcher) {
   const current = readJson(file);
   const wanted = cursorHooksConfig(launcher);
@@ -5700,7 +5796,7 @@ function mergeCursorHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    if (list.some((h) => String(h.command ?? "").includes("supabase-guardrails"))) continue;
+    if (list.some((h) => isOurHook(h, entries[0]?.command))) continue;
     list.push(...entries);
     changed = true;
   }
@@ -5715,7 +5811,7 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const isOurs = (h) => String(h.command ?? "").includes("supabase-guardrails");
+    const isOurs = (h) => isOurHook(h, entries[0]?.hooks?.[0]?.command);
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       for (const m of ours) {

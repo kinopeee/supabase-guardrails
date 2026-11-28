@@ -3,11 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
-import { isIgnoredPath, loadConfig, type Config } from "./config";
-import { findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
+import { isIgnoredPath, loadConfig as readConfigFile, type Config } from "./config";
+import { findSupabaseRoot, migrationFiles, searchSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, operationCwd, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude";
@@ -34,7 +34,7 @@ export interface HookResult {
   stdout: string;
   exitCode: number;
   /** For logs and tests. */
-  decision: Decision | "context" | "none" | "error";
+  decision: Decision | "context" | "block" | "none" | "error";
 }
 
 const CURSOR_PRE_EVENTS = new Set(["preToolUse", "beforeShellExecution", "beforeMCPExecution"]);
@@ -123,6 +123,21 @@ function projectRoot(payload: any, filePath?: string): string {
     if (match) return match;
   }
   return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
+}
+
+/** Problems found in config files during this hook call. They are reported, and the checks still run. */
+const configProblems = new Set<string>();
+
+/** A broken config file must not switch the checks off: the defaults are used and the problem is reported. */
+function loadConfig(start: string, stopAt?: string): Config {
+  return readConfigFile(start, stopAt, (problem) => configProblems.add(problem));
+}
+
+/** A file outside the project is named by its full path: `../../..` chains are hard to read. */
+function displayPath(root: string, file: string): string {
+  const abs = path.resolve(root, file);
+  const rel = path.relative(root, abs);
+  return toPosix(rel === "" || rel.startsWith("..") || path.isAbsolute(rel) ? abs : rel);
 }
 
 function isCheckable(file: string): boolean {
@@ -218,6 +233,8 @@ interface ShellSnapshot {
   files: Record<string, FileState>;
   /** The findings that were there before the command. */
   known: KnownFinding[];
+  /** The search for supabase folders stopped at its limit, so `dirs` may not hold all of them. */
+  searchCutShort?: boolean;
 }
 
 function watchedFiles(dirs: string[], migrationsOnly = false): Record<string, FileState> {
@@ -256,7 +273,8 @@ async function saveShellSnapshot(payload: any, root: string, cwd: string, comman
     // Every folder the command works in is watched, even when it has no supabase/ folder yet:
     // the command may create the first migration there. Supabase folders anywhere under the root
     // are watched too, because a command can name a file by path without entering its folder.
-    const dirs = new Set<string>([path.resolve(root), ...nestedSupabaseRoots(root)]);
+    const search = searchSupabaseRoots(root);
+    const dirs = new Set<string>([path.resolve(root), ...search.roots]);
     for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
@@ -264,7 +282,7 @@ async function saveShellSnapshot(payload: any, root: string, cwd: string, comman
     }
     const files = watchedFiles([...dirs]);
     const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f), f.severity, path.dirname(path.resolve(root, f.file))]);
-    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known };
+    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known, searchCutShort: search.cutShort };
     ensureStateDir();
     fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 0o600 });
   } catch (err) {
@@ -293,18 +311,20 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const config = loadConfig(path.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: displayPath(root, abs), what: payload.tool_name === "Write" ? "write" : "edit" };
     }
     case "postwrite": {
       const abs = path.resolve(root, action.filePath);
       if (!isCheckable(abs) || !fs.existsSync(abs)) return undefined;
       const findings = (await checkFile(abs, root, undefined)).filter((f) => f.severity !== "low");
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write" };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: displayPath(root, abs), what: "write" };
     }
     case "shell": {
       // Claude Code reports the shell's current directory as the payload's top-level cwd.
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path.isAbsolute(d)) ?? root;
-      const config = configFor(cwd, root);
+      // The config of the folder the checked part of the command runs in: `cd apps/api && psql ...`
+      // follows apps/api's settings, `psql ... && cd apps/api` does not.
+      const config = configFor(operationCwd(action.command.replace(/\\\n/g, " "), cwd), root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
@@ -318,7 +338,11 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       // Search again for nested supabase folders: the command may have created one without a cd.
       // Only its migrations count as new: env files next to it were not recorded before the command,
       // so we cannot tell whether the command changed them.
-      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      // A supabase folder that the search finds only now was created by the command, unless either
+      // search stopped at its limit: then the folder may simply have been out of reach before, and
+      // its old findings must not be reported as new.
+      const search = searchSupabaseRoots(before.root);
+      const created = before.searchCutShort || search.cutShort ? [] : search.roots.filter((d) => !before.dirs.includes(d));
       const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
       // Changed, new and deleted files: deleting the migration that enabled RLS opens the table too.
       const changed = [...new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
@@ -363,9 +387,9 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
         if (i >= 0) ranks.splice(i, 1);
         else fresh.push(f);
       }
-      const findings = fresh.filter((f) => f.severity !== "low");
+      const findings = fresh.filter((f) => f.severity !== "low").map((f) => ({ ...f, file: displayPath(before.root, f.file) }));
       const files = [...new Set(findings.map((f) => f.file))];
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed while the shell command ran)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig(root);
@@ -430,9 +454,9 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
     const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
     const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
-    const out: any = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
-    if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
-    return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
+    // A block already hands the reason to the agent. Sending it as context too would show it twice.
+    const out = hasHigh ? { decision: "block", reason: msg } : { hookSpecificOutput: { hookEventName, additionalContext: msg } };
+    return { stdout: JSON.stringify(out), exitCode: 0, decision: hasHigh ? "block" : "context" };
   }
 
   const action = outcome.decision === "deny" ? "blocked" : "warning";
@@ -463,6 +487,19 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
   };
 }
 
+/**
+ * Tells the user about a broken config file. The decision itself is unchanged: the checks ran with
+ * the default settings. Claude Code shows `systemMessage` to the user; Cursor has no such field.
+ */
+function withConfigProblems(result: HookResult, dialect: Dialect): HookResult {
+  if (configProblems.size === 0) return result;
+  const message = `supabase-guardrails: ${[...configProblems].join(" ")}`;
+  process.stderr.write(`${message}\n`);
+  if (dialect === "cursor") return result;
+  const out = result.stdout ? JSON.parse(result.stdout) : {};
+  return { ...result, stdout: JSON.stringify({ ...out, systemMessage: message }) };
+}
+
 function failOpen(dialect: Dialect, event: string, err: unknown): HookResult {
   const message = `supabase-guardrails hook error (the action was allowed): ${(err as Error)?.message ?? String(err)}`;
   process.stderr.write(`${message}\n`);
@@ -485,6 +522,7 @@ function log(file: string | undefined, entry: Record<string, unknown>): void {
 
 export async function runHook(stdin: string, opts: { hint?: string; logFile?: string } = {}): Promise<HookResult> {
   const started = performance.now();
+  configProblems.clear();
   let payload: any = {};
   let dialect: Dialect = opts.hint === "cursor" ? "cursor" : "claude";
   let event = "";
@@ -503,7 +541,7 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
       return render(dialect, event, undefined);
     }
     const outcome = await evaluate(action, root, payload);
-    const result = render(dialect, event, outcome);
+    const result = withConfigProblems(render(dialect, event, outcome), dialect);
     log(opts.logFile, {
       dialect,
       event,
@@ -511,6 +549,7 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
       target: outcome?.target,
       decision: result.decision,
       rules: outcome?.findings.map((f) => `${f.severity}:${f.ruleId}`) ?? [],
+      ...(configProblems.size ? { configProblems: [...configProblems] } : {}),
       ms: Math.round(performance.now() - started),
     });
     return result;

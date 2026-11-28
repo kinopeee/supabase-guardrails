@@ -25,22 +25,79 @@ export function defaultConfig(dir: string): Config {
   return { ignorePaths: [], rules: {}, failOn: "high", baseline: DEFAULT_BASELINE_FILE, dir };
 }
 
-/** Finds the nearest config file walking up from `start`, stopping at `stopAt` (inclusive). */
-export function loadConfig(start: string, stopAt?: string): Config {
+const SEVERITIES = ["high", "medium", "low"];
+
+/**
+ * Reads one config file and checks every setting.
+ *
+ * Without `onProblem` a problem throws, which is right for `check`: the user is there to fix it,
+ * and a mistyped `failOn` must not turn into "nothing fails". Hooks pass `onProblem` instead: a
+ * broken file must not switch the checks off, so the bad parts are dropped, the defaults are used
+ * for them, and each problem is reported.
+ */
+function readConfig(file: string, dir: string, onProblem?: (problem: string) => void): Config {
+  const strict: string[] = [];
+  /** `what` is wrong; `fallback` says what the hooks use instead. */
+  const report = (what: string, fallback: string): void => {
+    if (onProblem) onProblem(`${what} ${fallback}`);
+    else strict.push(what);
+  };
+  const stopIfStrict = (): void => {
+    if (strict.length > 0) throw new Error(strict.join("\n"));
+  };
+
+  let raw: any;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    report(`${file} could not be read (${(err as Error)?.message ?? String(err)}).`, "The default settings are used.");
+    stopIfStrict();
+    return defaultConfig(dir);
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    report(`${file} must contain a JSON object.`, "The default settings are used.");
+    stopIfStrict();
+    return defaultConfig(dir);
+  }
+  const drop = (key: string, expected: string): void => {
+    report(`${file}: "${key}" must be ${expected}.`, "The default is used for it.");
+    raw = { ...raw };
+    delete raw[key];
+  };
+  const isStrings = (v: unknown): boolean => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (raw.failOn !== undefined && !SEVERITIES.includes(raw.failOn)) drop("failOn", `"high", "medium" or "low"`);
+  if (raw.ignorePaths !== undefined && !isStrings(raw.ignorePaths)) drop("ignorePaths", "a list of strings");
+  if (raw.rules !== undefined && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+  // One mistyped level (`"hihg"`) would otherwise silence that rule: it has no rank, so it never blocks.
+  for (const [rule, level] of Object.entries(raw.rules ?? {})) {
+    if (SEVERITIES.includes(level as string) || level === "off") continue;
+    report(`${file}: rule "${rule}" must be "high", "medium", "low" or "off".`, "The rule's own severity is used.");
+    raw = { ...raw, rules: { ...raw.rules } };
+    delete raw.rules[rule];
+  }
+  if (raw.baseline !== undefined && typeof raw.baseline !== "string") drop("baseline", "a file name");
+  if (raw.supabase !== undefined && typeof raw.supabase !== "boolean") drop("supabase", "true or false");
+  if (raw.exposedSchemas !== undefined && !isStrings(raw.exposedSchemas)) drop("exposedSchemas", "a list of strings");
+  stopIfStrict();
+  return {
+    ...defaultConfig(dir),
+    ...raw,
+    ignorePaths: raw.ignorePaths ?? [],
+    rules: raw.rules ?? {},
+    dir,
+  };
+}
+
+/**
+ * Finds the nearest config file walking up from `start`, stopping at `stopAt` (inclusive).
+ * See `readConfig` for what `onProblem` changes.
+ */
+export function loadConfig(start: string, stopAt?: string, onProblem?: (problem: string) => void): Config {
   let dir = path.resolve(start);
   const stop = stopAt ? path.resolve(stopAt) : path.parse(dir).root;
   for (;;) {
     const file = path.join(dir, CONFIG_FILE);
-    if (fs.existsSync(file)) {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-      return {
-        ...defaultConfig(dir),
-        ...raw,
-        ignorePaths: raw.ignorePaths ?? [],
-        rules: raw.rules ?? {},
-        dir,
-      };
-    }
+    if (fs.existsSync(file)) return readConfig(file, dir, onProblem);
     if (dir === stop || path.dirname(dir) === dir) break;
     dir = path.dirname(dir);
   }

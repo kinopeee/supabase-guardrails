@@ -16,7 +16,7 @@ Details that keep false positives down:
 
 - **Edits are checked as the full file after the edit**, together with the other migrations in `supabase/migrations`. A policy written in an earlier migration counts, and a table created in one migration and secured in the next does not fail.
 - **Problems already in the project do not block unrelated edits.** Only findings in the file being written are reported.
-- **Shell commands** are parsed for embedded SQL: quoted SQL (`psql -c "..."`, `supabase db query "..."`), heredocs (`psql <<EOF`), `-f file.sql`, and migrations written from the shell (`cat > supabase/migrations/x.sql <<EOF`). A leading `cd dir &&` is followed, so relative paths resolve the way the shell will run them.
+- **Shell commands** are parsed for embedded SQL: quoted SQL (`psql -c "..."`, `supabase db query "..."`), heredocs (`psql <<EOF`), `-f file.sql`, and migrations written from the shell (`cat > supabase/migrations/x.sql <<EOF`). A leading `cd dir &&` is followed, so relative paths resolve the way the shell will run them. A command that runs from a subfolder is checked with the rules of the project above it, including the schemas that project exposes in `supabase/config.toml`. `[api] enabled = false` does not lower these findings: the SQL may reach your hosted database, and the local file says nothing about that one. After `cd apps/api &&`, the `supabase-guardrails.json` of `apps/api` applies. A `cd` that comes after the database command does not count.
   - `supabase db reset` (local) is allowed. `--linked` and `--db-url` are denied.
   - `supabase db push` is denied while the migrations contain high findings. `--dry-run` is always allowed.
 - **Medium findings never block** with the default `failOn: "high"`. Neither does anything in `ignorePaths` or anything ignored with a reason.
@@ -41,20 +41,20 @@ Watched files:
 - `supabase/migrations/*.sql`. The `supabase` folder is searched in the project root and up to three folders below it (for example `apps/web/supabase`), from the shell's current directory, and from every directory the command enters with `cd`, `pushd` or `git -C`.
 - `.env` and `.env.*` in those same directories, and next to the `supabase` folder.
 - A directory without a `supabase` folder is watched too, so the first migration a command creates there is checked.
-- After the command, the project is searched again for new `supabase` folders, so one that the command created by path is checked as well. Only its migrations are checked: env files next to it were not recorded before the command.
+- After the command, the project is searched again for new `supabase` folders, so one that the command created by path is checked as well. Only its migrations are checked: env files next to it were not recorded before the command. The search visits at most 2000 folders. In a project with more, a folder that turns up only after the command may just have been out of reach before, so it is not treated as new.
 
 Good to know:
 
 - **The change has already happened.** `PostToolUse` runs after the command, so it cannot undo the edit. `decision: "block"` tells Claude Code to stop and hand the message to the agent, which then fixes the file. Finding the problem is certain. Fixing it is up to the agent.
 - **A failed command is handled the same way.** In a live session, `decision: "block"` from `PostToolUseFailure` reached the agent as a blocking error, just like `PostToolUse`.
+- **A new problem from any change made while the command ran is reported**, whoever made the change. A change that adds no problem is not reported. The checker compares the files before and after the command, and cannot tell who changed them. If you save a migration in your editor during a long command, or the agent runs two commands at the same time, the change is reported for that command too. The message therefore says "changed while the shell command ran".
 - **Problems that were already there are not reported**, even in a file the command edited or renamed. A command that touches no watched file, such as `npm test`, produces no output.
 - **A known problem that got worse is reported again.** For example, a view that runs with its owner's rights is a medium finding, and becomes high once a command enables RLS on the table it reads.
 - **A changed migration is checked together with the other migrations.** If a command removes `enable row level security` from one migration, the table is reported even though it was created in another file.
 - **Deleting a migration counts as a change.** If the deleted file was the one that enabled RLS, the table is reported.
 - **A rewrite that keeps the time and size is still noticed**, because the content hash differs. Files over 512 KB are compared by time and size only.
-- **A command started in the background is mostly not covered.** Claude Code fires `PostToolUse` when a background command starts, not when it finishes. Only a change that is already on disk at that moment is found. In a live session the hook ran 0.15 s after `sleep 3 && sed -i ...` started. The file had not changed yet, so nothing was reported. This is true for any hook that looks at the result of a command, not only this one. `PreToolUse` checks are not affected.
-- **On a high finding the agent receives the message twice**: once as the reason for the block and once as added context.
-- **A file outside the project is shown with a relative path**, such as `../../tmp/app/supabase/migrations/x.sql`.
+- **A command started in the background is mostly not covered.** Claude Code fires `PostToolUse` when a background command starts, not when it finishes. Only a change that is already on disk at that moment is found. In a live session, `sed -i ... && sleep 5` was found, because the file changed before the hook ran. `sleep 3 && sed -i ...` was not: the hook ran 0.15 s after the start, when the file had not changed yet. This is true for any hook that looks at the result of a command, not only this one. `PreToolUse` checks are not affected.
+- **A file outside the project is named by its full path.** Files inside it are shown relative to the project root.
 - **A command that was denied gets no record**, because it never runs.
 - **A command that needs confirmation does get a record.** If the user lets it run, the files are checked afterwards like any other command.
 - **No `tool_use_id`, or no record, means no check.** The hook then prints nothing.
@@ -76,7 +76,7 @@ A hook gives the same answer for the same input, every time. A model does not, h
 
 "Every time the hook runs" has one exception, on purpose: the hooks [fail open](#speed-and-failure-behavior). What you see depends on what went wrong:
 
-- **The checker crashes.** The action is allowed. Claude Code shows the error as a system message. Cursor only gets the error on stderr.
+- **The checker crashes.** The action is allowed. Claude Code shows the error to the user as a system message. The agent does not receive it. Cursor only gets the error on stderr.
 - **The record from before a command cannot be written.** The command runs, a message is written to stderr, and the check after the command is skipped.
 - **The record is missing.** The check after the command is skipped and nothing is reported.
 
@@ -111,6 +111,12 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
 - **Fails open.** If the checker crashes or receives input it does not understand, it allows the action and logs the error.
   - Cursor gets `{"permission":"allow"}`. Claude Code gets an informational `systemMessage`.
   - SQL that cannot be parsed is reported as low and does not block.
+- **A broken `supabase-guardrails.json` does not switch the checks off.** A typo in that file would otherwise make every hook call fail open.
+  - If the file is not valid JSON, the hooks use the default settings.
+  - If one setting has the wrong type, for example `"failOn": "never"`, only that setting falls back to its default.
+  - If a rule has a level that does not exist, for example `"hihg"`, that rule keeps its own severity.
+  - Either way the problem is written to stderr, and Claude Code shows it to the user as a `systemMessage` on every hook call until the file is fixed.
+  - `check` is stricter: for any of these problems it stops with exit code 2 and names the file and the setting, because you are there to fix it. A mistyped `failOn` would otherwise mean that nothing fails.
 - **Deduplication.** Cursor also runs Claude Code hooks from `.claude/settings.json`, so one tool call can reach the checker twice. The first call for a `tool_use_id` does the work and the other returns immediately.
   - `beforeShellExecution` is deduplicated separately, because it is the only Cursor event that can ask the user for confirmation.
   - Lock files live in `$SUPABASE_GUARDRAILS_STATE_DIR`, which defaults to `<tmp>/supabase-guardrails-hooks-<uid>` (private to your user), and expire after two minutes.
@@ -141,7 +147,7 @@ Things we ran into while testing:
 - Denials use `hookSpecificOutput.permissionDecision = "deny"` with the full message in `permissionDecisionReason`.
 - Allowed calls print nothing.
 - `PostToolUse` returns `additionalContext` for medium findings after a write or edit.
-- `PostToolUse` and `PostToolUseFailure` for `Bash` re-check the files the command changed, and add `decision: "block"` on a high finding (see [Files changed by a shell command](#files-changed-by-a-shell-command)).
+- `PostToolUse` and `PostToolUseFailure` for `Bash` re-check the files the command changed (see [Files changed by a shell command](#files-changed-by-a-shell-command)). On a high finding they return `decision: "block"` with the message as `reason`, and no `additionalContext`: Claude Code hands both to the agent, so the message would arrive twice.
 - `init` adds `Bash` to the `PostToolUse` matcher and adds a `PostToolUseFailure` hook for `Bash`. If your `.claude/settings.json` was written by an older version, run `init` again: the default matcher is updated, the missing event is added, and a matcher you edited yourself is left alone.
 
-The shell command checks were run in a live Claude Code session (see [verification](verification.md#claude-code)). Denying a file write and the MCP checks were verified by replaying payloads in the documented format through the same code path, not in a live session.
+File writes, shell commands and the hooks that `init` writes were run in live Claude Code sessions (see [verification](verification.md#claude-code)). The MCP checks, `supabase db push` and the plugin were verified by replaying payloads in the documented format through the same code path, not in a live session.

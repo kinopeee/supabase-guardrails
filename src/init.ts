@@ -58,6 +58,22 @@ export function claudeHooksConfig(launcher: string): any {
   };
 }
 
+/**
+ * Whether a hook entry runs this tool. Two things must hold:
+ * - the package name stands on its own in the command (`supabase-guardrails@0.1.0`,
+ *   `node_modules/supabase-guardrails/dist/cli.cjs`), not as part of a longer name such as the
+ *   project folder `supabase-guardrails-demo`;
+ * - `hook` is an argument. The agent name after it is optional and may be quoted, so it is not required.
+ *
+ * A hook whose command is exactly the one `init` is about to write is ours too. That covers a
+ * custom `--hook-command`, which can be anything.
+ */
+function isOurHook(h: any, wanted?: string): boolean {
+  const command = String(h?.command ?? "");
+  if (wanted !== undefined && command === wanted) return true;
+  return /(?:^|[\s/"'=])supabase-guardrails(?=$|[\s/"'@])/.test(command) && /(?:^|\s)["']?hook["']?(?=\s|$)/.test(command);
+}
+
 function mergeCursorHooks(file: string, launcher: string): boolean {
   const current = readJson(file);
   const wanted = cursorHooksConfig(launcher);
@@ -66,7 +82,7 @@ function mergeCursorHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    if (list.some((h) => String(h.command ?? "").includes("supabase-guardrails"))) continue;
+    if (list.some((h) => isOurHook(h, entries[0]?.command))) continue;
     list.push(...entries);
     changed = true;
   }
@@ -84,7 +100,7 @@ function mergeClaudeHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    const isOurs = (h: any): boolean => String(h.command ?? "").includes("supabase-guardrails");
+    const isOurs = (h: any): boolean => isOurHook(h, entries[0]?.hooks?.[0]?.command);
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       // Entries written by an older version get the new default matcher; edited matchers are kept.

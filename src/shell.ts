@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import type { Config } from "./config";
-import { findSupabaseRoot, migrationFiles } from "./project";
+import { findSupabaseRoot, isSupabaseProject, migrationFiles } from "./project";
 import { ruleInfo } from "./rules/catalog";
 import { SEVERITY_RANK, type Finding, type Severity } from "./types";
 
@@ -51,6 +51,22 @@ export function extractSql(command: string, cwd: string): string[] {
   return out.filter((s) => SQL_KEYWORDS.test(s));
 }
 
+/**
+ * The nearest folder at or above `dir` that is a Supabase project. A command often runs from a
+ * subfolder (`src/lib`, or after `cd docs`), which has no `supabase` folder of its own: without
+ * this walk the Supabase rules would be off there, and `psql -c "... disable row level security"`
+ * would pass.
+ */
+function supabaseProjectDir(dir: string): string | undefined {
+  let d = path.resolve(dir);
+  for (;;) {
+    if (isSupabaseProject(d)) return d;
+    const up = path.dirname(d);
+    if (up === d) return undefined;
+    d = up;
+  }
+}
+
 export async function analyzeSqlText(
   sql: string,
   cwd: string,
@@ -58,9 +74,13 @@ export async function analyzeSqlText(
   mode: { kind: "adhoc"; label: string } | { kind: "migration"; label: string; supabaseRoot: string },
 ): Promise<Finding[]> {
   if (mode.kind === "adhoc") {
-    const virtual = path.join(cwd, "__guardrails_adhoc__.sql");
+    const project = supabaseProjectDir(cwd) ?? cwd;
+    // A file under `supabase/` is checked with the schemas that project's config.toml exposes: that
+    // is the best information there is about the database the SQL will reach.
+    const sbDir = path.join(project, "supabase");
+    const virtual = path.join(fs.existsSync(sbDir) ? sbDir : project, "__guardrails_adhoc__.sql");
     const res = await runCheck({
-      cwd,
+      cwd: project,
       sqlFiles: [],
       otherFiles: [],
       config: { ...config, ignorePaths: [] },
@@ -68,6 +88,10 @@ export async function analyzeSqlText(
       onlyFiles: new Set([virtual]),
       adhocFiles: new Set([virtual]),
       useBaseline: false,
+      // The SQL runs against a database directly, and that may be the hosted one (`psql "$DATABASE_URL"`,
+      // MCP execute_sql). `[api] enabled = false` in the local config.toml says nothing about it, so it
+      // does not lower the findings here, the same as before `supabase db push`.
+      remoteTarget: true,
     });
     return res.findings.map((f) => ({ ...f, file: mode.label }));
   }
@@ -89,14 +113,19 @@ export async function analyzeSqlText(
  * `cd -P dir` and `cd -- dir`: flags and the end-of-options marker come before the target.
  * Only spaces and tabs may follow them: a newline ends the command (`cd -P` alone goes home).
  */
-const CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
+const CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(--[ \t]+)?`;
 const CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 /** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
 const CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 
-function cdTarget(raw: string): string | undefined {
-  const target = raw.replace(/^["']|["']$/g, "");
-  return target === "-" || target.startsWith("~") || target.includes("$") ? undefined : target;
+/** `m` is a match of CD_STRICT or CD_LOOSE: group 1 is the end-of-options marker, group 2 the target. */
+function cdTarget(m: RegExpMatchArray): string | undefined {
+  const target = m[2].replace(/^["']|["']$/g, "");
+  // `cd -`, and a flag with nothing after it (`cd -P` alone goes home), name no directory.
+  // After `--` the word is a directory whatever it looks like: `cd -- -P` enters a folder called -P.
+  // A lone dash is the exception: `cd -- -` still goes back to the previous folder.
+  if (target === "-" || (!m[1] && /^(?:-[LPe@]*|--)$/.test(target))) return undefined;
+  return target.startsWith("~") || target.includes("$") ? undefined : target;
 }
 
 /** Every directory a command works in, in order: the starting one, then each `cd` target. */
@@ -104,7 +133,7 @@ export function visitedDirs(command: string, cwd: string): string[] {
   const dirs = [cwd];
   let dir = cwd;
   for (const m of command.matchAll(CD_STRICT)) {
-    const target = cdTarget(m[1]);
+    const target = cdTarget(m);
     if (target === undefined) continue;
     dir = path.resolve(dir, target);
     dirs.push(dir);
@@ -119,7 +148,7 @@ export function visitedDirs(command: string, cwd: string): string[] {
  * returned. Watching a folder too many is harmless.
  */
 export function possibleDirs(command: string, cwd: string, max = 64): string[] {
-  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t): t is string => t !== undefined);
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m)).filter((t): t is string => t !== undefined);
   // First the two likely readings of every target: from the start, and as a plain chain of moves.
   // They are few, so no target named in the command is ever left out.
   const dirs = new Set([cwd]);
@@ -148,10 +177,38 @@ export function effectiveCwd(command: string, cwd: string): string {
   return dirs[dirs.length - 1];
 }
 
+/**
+ * A database client or the Supabase CLI where a command starts: at the beginning, or after `&&`,
+ * `;`, `|`, a newline or an opening bracket, with optional `VAR=value` and `npx`-style prefixes.
+ * The same word as an argument is not an operation: `cd supabase` and `ls supabase` only name a folder.
+ */
+const OPERATION = /(?:^|&&|;|\||\n|\(|\{)\s*(?:\w+=\S*\s+)*(?:(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*|(?:pnpm|yarn)\s+(?:dlx\s+|exec\s+)?|sudo\s+)?(?:psql|pgcli|supabase)(?![\w./-])/;
+
+/**
+ * The directory in effect where the command starts doing something we check. For the usual
+ * `cd dir && psql ...` that is `dir`. For `psql ... && cd dir` it is the starting directory: the
+ * later move must not decide which project, or which config file, the SQL is checked against.
+ * Text inside quotes is skipped when looking for the operation (`echo "run psql" && cd dir && psql`).
+ * When no operation is found this way (`docker exec db psql`, `rm supabase/migrations/x.sql`), the
+ * last directory is used, as for any other command.
+ */
+export function operationCwd(command: string, cwd: string): string {
+  const unquoted = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => " ".repeat(q.length));
+  const at = unquoted.search(OPERATION);
+  if (at < 0) return effectiveCwd(command, cwd);
+  let dir = cwd;
+  for (const m of command.matchAll(CD_STRICT)) {
+    if ((m.index ?? 0) >= at) break;
+    const target = cdTarget(m);
+    if (target !== undefined) dir = path.resolve(dir, target);
+  }
+  return dir;
+}
+
 export async function analyzeCommand(command: string, hookCwd: string, config: Config): Promise<Verdict> {
   const findings: Finding[] = [];
   const cmd = command.replace(/\\\n/g, " ");
-  const cwd = effectiveCwd(cmd, hookCwd);
+  const cwd = operationCwd(cmd, hookCwd);
 
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+reset\b/.test(cmd) && /--(linked|db-url)\b/.test(cmd)) {
     findings.push(

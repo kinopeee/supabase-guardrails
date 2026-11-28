@@ -4,7 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runHook } from "../src/hooks";
-import { effectiveCwd, possibleDirs } from "../src/shell";
+import { searchSupabaseRoots } from "../src/project";
+import { effectiveCwd, operationCwd, possibleDirs } from "../src/shell";
 import { FIXTURES } from "./helpers";
 
 const INIT_SQL = `create table public.todos (
@@ -305,6 +306,83 @@ describe("Claude Code hooks", () => {
     expect(ok.stdout).toBe("");
   });
 
+  it("checks SQL in a command that runs from a subfolder of the project", async () => {
+    const sub = path.join(project, "docs", "notes");
+    fs.mkdirSync(sub, { recursive: true });
+    const command = 'psql "$DATABASE_URL" -c "alter table public.todos disable row level security;"';
+    const bash = (cwd: string, cmd: string) =>
+      JSON.stringify({ cwd, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: cmd }, tool_use_id: `toolu_${++toolUseCounter}` });
+    // The session's shell is already in the subfolder, which has no supabase folder of its own.
+    const fromSub = JSON.parse((await runHook(bash(sub, command))).stdout);
+    expect(fromSub.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(fromSub.hookSpecificOutput.permissionDecisionReason).toContain("rls_disabled_in_public");
+    // The command enters the subfolder itself.
+    const afterCd = JSON.parse((await runHook(bash(project, `cd docs/notes && ${command}`))).stdout);
+    expect(afterCd.hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("checks SQL in a command against the schemas the project exposes", async () => {
+    fs.writeFileSync(path.join(project, "supabase", "config.toml"), '[api]\nschemas = ["api"]\n');
+    const bash = (cwd: string, sql: string) =>
+      JSON.stringify({ cwd, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: `psql "$DATABASE_URL" -c "${sql}"` }, tool_use_id: `toolu_${++toolUseCounter}` });
+    for (const cwd of [project, path.join(project, "supabase")]) {
+      // `api` is exposed, so a table there needs RLS; `public` is not exposed in this project.
+      const exposed = JSON.parse((await runHook(bash(cwd, "create table api.notes (id int);"))).stdout);
+      expect(exposed.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect((await runHook(bash(cwd, "create table public.notes (id int);"))).stdout).toBe("");
+    }
+  });
+
+  it("does not lower SQL sent to a database because the local API is switched off", async () => {
+    // The SQL may reach the hosted database, and the local config.toml says nothing about that one.
+    fs.writeFileSync(path.join(project, "supabase", "config.toml"), '[api]\nenabled = false\n');
+    const sql = "alter table public.todos disable row level security;";
+    const shell = JSON.parse((await runHook(claude("PreToolUse", "Bash", { command: `psql "$DATABASE_URL" -c "${sql}"` }))).stdout);
+    expect(shell.hookSpecificOutput.permissionDecision).toBe("deny");
+    const mcp = JSON.parse((await runHook(claude("PreToolUse", "mcp__supabase__execute_sql", { project_id: "x", query: sql }))).stdout);
+    expect(mcp.hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("uses the config of the folder the command enters", async () => {
+    const api = path.join(project, "apps", "api");
+    fs.mkdirSync(api, { recursive: true });
+    fs.writeFileSync(path.join(api, "supabase-guardrails.json"), JSON.stringify({ supabase: false }));
+    const sql = "alter table public.todos disable row level security;";
+    const bash = (command: string) => JSON.stringify({ cwd: project, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id: `toolu_${++toolUseCounter}` });
+    // apps/api has switched the Supabase rules off for itself; the project root has not.
+    expect((await runHook(bash(`cd apps/api && psql "$DATABASE_URL" -c "${sql}"`))).stdout).toBe("");
+    expect(JSON.parse((await runHook(bash(`psql "$DATABASE_URL" -c "${sql}"`))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    // A move after the SQL has run does not lend it that folder's settings.
+    expect(JSON.parse((await runHook(bash(`psql "$DATABASE_URL" -c "${sql}" && cd apps/api`))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("reads a SQL file after two moves, the first into a folder called supabase", async () => {
+    const seeds = path.join(project, "supabase", "seeds");
+    fs.mkdirSync(seeds, { recursive: true });
+    fs.writeFileSync(path.join(seeds, "wipe.sql"), "delete from public.todos;\n");
+    const out = JSON.parse((await runHook(claude("PreToolUse", "Bash", { command: 'cd supabase && cd seeds && psql "$DATABASE_URL" -f wipe.sql' }))).stdout);
+    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain("delete_without_where");
+  });
+
+  it("finds the directory in effect where the checked part of a command starts", () => {
+    expect(operationCwd("cd apps/api && psql -f x.sql", "/repo")).toBe("/repo/apps/api");
+    expect(operationCwd("psql -f x.sql && cd apps/api", "/repo")).toBe("/repo");
+    expect(operationCwd("cd a && supabase db push && cd ../b", "/repo")).toBe("/repo/a");
+    // The folder name is not the operation, and neither is text inside quotes.
+    expect(operationCwd("cd supabase && psql -f seed.sql", "/repo")).toBe("/repo/supabase");
+    expect(operationCwd('echo "running psql" && cd apps/api && psql -f x.sql', "/repo")).toBe("/repo/apps/api");
+    // A folder called supabase is not the operation, as a cd target or as any other argument.
+    expect(operationCwd("cd supabase && cd seeds && psql -f seed.sql", "/repo")).toBe("/repo/supabase/seeds");
+    expect(operationCwd("ls supabase && cd apps/api && psql -f x.sql", "/repo")).toBe("/repo/apps/api");
+    expect(operationCwd("cd apps/web && npx --yes supabase db push && cd ..", "/repo")).toBe("/repo/apps/web");
+    expect(operationCwd('cd apps/web && PGPASSWORD=x psql -f x.sql && cd ..', "/repo")).toBe("/repo/apps/web");
+    // An operation we do not recognize at the start of a command: the last directory.
+    expect(operationCwd("cd apps/web && rm supabase/migrations/20240101000000_init.sql", "/repo")).toBe("/repo/apps/web");
+    // Nothing we check: the last directory, as before.
+    expect(operationCwd("cd apps/api && npm test", "/repo")).toBe("/repo/apps/api");
+  });
+
   it("feeds medium findings back after the write (PostToolUse)", async () => {
     const file = path.join(project, "supabase/migrations/20240102000000_p.sql");
     fs.writeFileSync(file, `create policy "team edit" on public.todos for update to authenticated using (auth.uid() is not null);\n`);
@@ -335,7 +413,21 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(out.reason).toContain("rls_disabled_in_public");
     expect(out.reason).toContain("supabase/migrations/20240101000000_init.sql");
     expect(out.reason).toContain("alter table public.todos enable row level security;");
-    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUse", additionalContext: out.reason });
+    // The block reason reaches the agent on its own; the same text as context would show it twice.
+    expect(out.hookSpecificOutput).toBeUndefined();
+  });
+
+  it("names a changed file outside the project by its full path", async () => {
+    const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sbg-outside-")));
+    fs.mkdirSync(path.join(other, "supabase", "migrations"), { recursive: true });
+    const file = path.join(other, "supabase", "migrations", "20240101000000_init.sql");
+    fs.writeFileSync(file, fs.readFileSync(migration("20240101000000_init.sql"), "utf8"));
+    const out = await bashThenPost(`cd ${other} && python3 gen.py`, () =>
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("enable row level security", "disable row level security")),
+    );
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain(file.split(path.sep).join("/"));
+    expect(out.reason).not.toContain("../");
   });
 
   it("blocks when a script creates a migration without RLS", async () => {
@@ -500,6 +592,29 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(out.decision).toBe("block");
   });
 
+  it("does not call an old supabase folder new when the folder search was cut short", async () => {
+    // Twice as many folders as the search visits, and twelve old projects among them. Which of them
+    // the search reaches depends on the order the file system lists folders in, so the test does
+    // not rely on one: it needs at least one project out of reach before the command.
+    const old = Array.from({ length: 12 }, (_, i) => path.join(project, `zz${String(i).padStart(2, "0")}`));
+    for (const dir of old) {
+      fs.mkdirSync(path.join(dir, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "supabase", "migrations", "20240101000000_legacy.sql"), "create table public.legacy (id int);\n");
+    }
+    const fillers = Array.from({ length: 4000 }, (_, i) => path.join(project, `d${String(i).padStart(4, "0")}`));
+    for (const dir of fillers) fs.mkdirSync(dir);
+    const before = searchSupabaseRoots(project);
+    expect(before.cutShort).toBe(true);
+    expect(old.filter((dir) => !before.roots.includes(dir)).length).toBeGreaterThan(0);
+
+    const out = await bashThenPost("rm -rf d*", () => {
+      for (const dir of fillers) fs.rmdirSync(dir);
+    });
+    // Now every old project is in reach. None of them is new, so nothing is reported.
+    expect(searchSupabaseRoots(project)).toEqual({ roots: expect.arrayContaining(old), cutShort: false });
+    expect(out).toBeUndefined();
+  });
+
   it("does not let a known problem in another project hide the same problem copied into this one", async () => {
     const legacy = "create table public.legacy (id int);\n";
     for (const name of ["a", "b"]) fs.mkdirSync(path.join(project, "apps", name, "supabase", "migrations"), { recursive: true });
@@ -537,6 +652,15 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(possibleDirs("cd -- /workspace/app", "/repo")).not.toContain("/repo/--");
     // `cd -P` alone goes home; the cd on the next line is a separate command.
     expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).toContain("/workspace/sibling");
+    expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).not.toContain("/repo/-P");
+    // After the end-of-options marker, a name that starts with a dash is a directory, even one that looks like a flag.
+    expect(possibleDirs("cd -- -drafts && python3 gen.py", "/repo")).toContain("/repo/-drafts");
+    expect(possibleDirs("cd -- -P && python3 gen.py", "/repo")).toContain("/repo/-P");
+    expect(effectiveCwd("cd -- -P && psql -f danger.sql", "/work")).toBe("/work/-P");
+    expect(effectiveCwd("cd -P && psql -f danger.sql", "/work")).toBe("/work");
+    // A lone dash goes back to the previous folder, with or without the marker.
+    expect(possibleDirs("cd -- - && python3 gen.py", "/repo")).toEqual(["/repo"]);
+    expect(possibleDirs("cd - && python3 gen.py", "/repo")).toEqual(["/repo"]);
     // The same parsing decides which project `supabase db push` is checked against.
     expect(effectiveCwd("cd -- apps/web && supabase db push", "/repo")).toBe("/repo/apps/web");
   });
@@ -634,7 +758,7 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     const out = JSON.parse((await runHook(payload("PostToolUseFailure"))).stdout);
     expect(out.decision).toBe("block");
     expect(out.reason).toContain("rls_disabled_in_public");
-    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUseFailure", additionalContext: out.reason });
+    expect(out.hookSpecificOutput).toBeUndefined();
   });
 
   it("says nothing after a failed command that changed no watched file", async () => {
@@ -698,6 +822,71 @@ describe("fail-open behavior", () => {
     const r = await runHook("{not json", { hint: "cursor" });
     expect(r.exitCode).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({ permission: "allow" });
+  });
+
+  describe("a broken supabase-guardrails.json does not switch the checks off", () => {
+    const config = () => path.join(project, "supabase-guardrails.json");
+    const write = () => claude("PreToolUse", "Write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: VULNERABLE });
+
+    it("still denies a write when the file is not valid JSON, and tells the user", async () => {
+      fs.writeFileSync(config(), "{ not json");
+      const r = await runHook(write());
+      const out = JSON.parse(r.stdout);
+      expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(out.systemMessage).toContain("supabase-guardrails.json could not be read");
+      expect(out.systemMessage).toContain("The default settings are used.");
+      expect(r.decision).toBe("deny");
+    });
+
+    it("tells the user on an allowed call too", async () => {
+      fs.writeFileSync(config(), "{ not json");
+      const r = await runHook(claude("PreToolUse", "Write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: FIXED }));
+      expect(r.decision).toBe("allow");
+      expect(Object.keys(JSON.parse(r.stdout))).toEqual(["systemMessage"]);
+    });
+
+    it("still checks a shell command and the files it changes", async () => {
+      fs.writeFileSync(config(), "[]");
+      const denied = JSON.parse((await runHook(claude("PreToolUse", "Bash", { command: 'psql "$DATABASE_URL" -c "delete from public.todos"' }))).stdout);
+      expect(denied.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(denied.systemMessage).toContain("must contain a JSON object");
+
+      const id = "toolu_bash_broken_config";
+      const payload = (event: string) => JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "python3 gen.py" }, tool_use_id: id });
+      await runHook(payload("PreToolUse"));
+      fs.writeFileSync(path.join(project, "supabase/migrations/20240102000000_m.sql"), VULNERABLE);
+      const after = JSON.parse((await runHook(payload("PostToolUse"))).stdout);
+      expect(after.decision).toBe("block");
+      expect(after.systemMessage).toContain("must contain a JSON object");
+    });
+
+    it("does not let a mistyped rule level silence the rule", async () => {
+      fs.writeFileSync(config(), JSON.stringify({ rules: { rls_disabled_in_public: "hihg" }, baseline: 123, supabase: "yes" }));
+      const r = await runHook(write());
+      const out = JSON.parse(r.stdout);
+      expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(out.systemMessage).toContain('rule "rls_disabled_in_public" must be');
+      expect(out.systemMessage).toContain('"baseline" must be');
+      expect(out.systemMessage).toContain('"supabase" must be');
+    });
+
+    it("drops only the setting that has the wrong type", async () => {
+      fs.writeFileSync(config(), JSON.stringify({ failOn: "never", ignorePaths: "supabase/**", rules: { rls_disabled_in_public: "off" } }));
+      const r = await runHook(write());
+      const out = JSON.parse(r.stdout);
+      // The valid rule override is kept, so the write is allowed; the two bad settings are reported.
+      expect(r.decision).toBe("allow");
+      expect(out.systemMessage).toContain('"failOn" must be');
+      expect(out.systemMessage).toContain('"ignorePaths" must be');
+      expect(out.systemMessage).not.toContain('"rules"');
+    });
+
+    it("does not add a message for Cursor, which has no field for it", async () => {
+      fs.writeFileSync(config(), "{ not json");
+      const out = JSON.parse((await runHook(cursorWrite("supabase/migrations/20240102000000_m.sql", VULNERABLE))).stdout);
+      expect(out.permission).toBe("deny");
+      expect(out.systemMessage).toBeUndefined();
+    });
   });
 
   it("allows unparseable SQL instead of blocking", async () => {

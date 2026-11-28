@@ -163,7 +163,9 @@ Without the action: `npx --yes supabase-guardrails@0 check --format github`. The
   }
   ```
 
-Exposed schemas are read from `[api] schemas` in `supabase/config.toml`. If `[api] enabled = false`, API-exposure findings drop to low, except right before `supabase db push`.
+If this file is broken or a setting has a value that does not exist, the hooks keep checking with the default settings and tell you. `check` stops and names the file.
+
+Exposed schemas are read from `[api] schemas` in `supabase/config.toml`. If `[api] enabled = false`, API-exposure findings in your files drop to low. They stay high right before `supabase db push`, and for SQL the agent sends to a database itself (`psql -c`, the Supabase MCP tools), because that database may be your hosted project.
 
 ## How it fits with Supabase's tools
 
@@ -221,8 +223,9 @@ Several good projects tackle parts of this problem; pick what fits:
 - **The live Cursor agent was blocked, then fixed it.**
   - A migration without RLS and with `USING (true)` on writes was denied. The agent applied the suggested SQL and the retry was allowed.
   - Also denied in the live session: `supabase db reset --linked`, `psql -c "delete from public.comments"`, and a heredoc that disabled RLS in a migration.
-- **A live Claude Code session caught a file changed by `sed -i`.**
-  - A command turned RLS off in a migration. The agent was told, with the SQL to paste, both when the command succeeded and when it failed.
+- **Live Claude Code sessions were blocked too.**
+  - Writes and edits were denied for a table without RLS, for turning RLS off, and for a secret key in a `NEXT_PUBLIC_` variable. So was `psql -c "delete from public.todos"`.
+  - A `sed -i` command turned RLS off in a migration. The agent was told, with the SQL to paste, both when the command succeeded and when it failed.
   - A change made by a command running in the background was **not** caught: Claude Code runs the hook when such a command starts, not when it finishes.
 - **The false-positive numbers.**
   - The good fixtures produce 0 high and 0 medium findings.

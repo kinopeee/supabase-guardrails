@@ -62,6 +62,14 @@ export function findSupabaseRoot(dir: string, stopAt: string): string | undefine
  * The walk is shallow and capped so a hook call stays fast.
  */
 export function nestedSupabaseRoots(root: string, maxDepth = 3, maxDirs = 2000): string[] {
+  return searchSupabaseRoots(root, maxDepth, maxDirs).roots;
+}
+
+/**
+ * The same search, and whether it stopped at the folder limit. A search that was cut short did not
+ * see the whole project, so two such searches can return different folders for the same project.
+ */
+export function searchSupabaseRoots(root: string, maxDepth = 3, maxDirs = 2000): { roots: string[]; cutShort: boolean } {
   const out: string[] = [];
   let seen = 0;
   const visit = (dir: string, depth: number): void => {
@@ -81,7 +89,7 @@ export function nestedSupabaseRoots(root: string, maxDepth = 3, maxDirs = 2000):
     }
   };
   visit(path.resolve(root), 0);
-  return out;
+  return { roots: out, cutShort: seen > maxDirs };
 }
 
 function listDir(dir: string): string[] {
