@@ -3146,6 +3146,14 @@ function readConfig(file, dir, onProblem) {
       drop("ignorePaths", "a list of strings");
     }
     if (raw.rules !== void 0 && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+    for (const [rule, level] of Object.entries(raw.rules ?? {})) {
+      if (SEVERITIES.includes(level) || level === "off") continue;
+      onProblem(`${file}: rule "${rule}" must be "high", "medium", "low" or "off". The rule's own severity is used.`);
+      raw = { ...raw, rules: { ...raw.rules } };
+      delete raw.rules[rule];
+    }
+    if (raw.baseline !== void 0 && typeof raw.baseline !== "string") drop("baseline", "a file name");
+    if (raw.supabase !== void 0 && typeof raw.supabase !== "boolean") drop("supabase", "true or false");
     if (raw.exposedSchemas !== void 0 && !(Array.isArray(raw.exposedSchemas) && raw.exposedSchemas.every((s) => typeof s === "string"))) {
       drop("exposedSchemas", "a list of strings");
     }
@@ -5144,11 +5152,21 @@ function extractSql(command, cwd) {
   }
   return out.filter((s) => SQL_KEYWORDS.test(s));
 }
+function supabaseProjectDir(dir) {
+  let d = path6.resolve(dir);
+  for (; ; ) {
+    if (isSupabaseProject(d)) return d;
+    const up = path6.dirname(d);
+    if (up === d) return void 0;
+    d = up;
+  }
+}
 async function analyzeSqlText(sql, cwd, config, mode) {
   if (mode.kind === "adhoc") {
-    const virtual2 = path6.join(cwd, "__guardrails_adhoc__.sql");
+    const project = supabaseProjectDir(cwd) ?? cwd;
+    const virtual2 = path6.join(project, "__guardrails_adhoc__.sql");
     const res2 = await runCheck({
-      cwd,
+      cwd: project,
       sqlFiles: [],
       otherFiles: [],
       config: { ...config, ignorePaths: [] },

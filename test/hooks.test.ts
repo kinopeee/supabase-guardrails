@@ -305,6 +305,21 @@ describe("Claude Code hooks", () => {
     expect(ok.stdout).toBe("");
   });
 
+  it("checks SQL in a command that runs from a subfolder of the project", async () => {
+    const sub = path.join(project, "docs", "notes");
+    fs.mkdirSync(sub, { recursive: true });
+    const command = 'psql "$DATABASE_URL" -c "alter table public.todos disable row level security;"';
+    const bash = (cwd: string, cmd: string) =>
+      JSON.stringify({ cwd, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: cmd }, tool_use_id: `toolu_${++toolUseCounter}` });
+    // The session's shell is already in the subfolder, which has no supabase folder of its own.
+    const fromSub = JSON.parse((await runHook(bash(sub, command))).stdout);
+    expect(fromSub.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(fromSub.hookSpecificOutput.permissionDecisionReason).toContain("rls_disabled_in_public");
+    // The command enters the subfolder itself.
+    const afterCd = JSON.parse((await runHook(bash(project, `cd docs/notes && ${command}`))).stdout);
+    expect(afterCd.hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
   it("feeds medium findings back after the write (PostToolUse)", async () => {
     const file = path.join(project, "supabase/migrations/20240102000000_p.sql");
     fs.writeFileSync(file, `create policy "team edit" on public.todos for update to authenticated using (auth.uid() is not null);\n`);
@@ -751,6 +766,16 @@ describe("fail-open behavior", () => {
       const after = JSON.parse((await runHook(payload("PostToolUse"))).stdout);
       expect(after.decision).toBe("block");
       expect(after.systemMessage).toContain("must contain a JSON object");
+    });
+
+    it("does not let a mistyped rule level silence the rule", async () => {
+      fs.writeFileSync(config(), JSON.stringify({ rules: { rls_disabled_in_public: "hihg" }, baseline: 123, supabase: "yes" }));
+      const r = await runHook(write());
+      const out = JSON.parse(r.stdout);
+      expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(out.systemMessage).toContain('rule "rls_disabled_in_public" must be');
+      expect(out.systemMessage).toContain('"baseline" must be');
+      expect(out.systemMessage).toContain('"supabase" must be');
     });
 
     it("drops only the setting that has the wrong type", async () => {

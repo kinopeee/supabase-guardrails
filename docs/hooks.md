@@ -16,7 +16,7 @@ Details that keep false positives down:
 
 - **Edits are checked as the full file after the edit**, together with the other migrations in `supabase/migrations`. A policy written in an earlier migration counts, and a table created in one migration and secured in the next does not fail.
 - **Problems already in the project do not block unrelated edits.** Only findings in the file being written are reported.
-- **Shell commands** are parsed for embedded SQL: quoted SQL (`psql -c "..."`, `supabase db query "..."`), heredocs (`psql <<EOF`), `-f file.sql`, and migrations written from the shell (`cat > supabase/migrations/x.sql <<EOF`). A leading `cd dir &&` is followed, so relative paths resolve the way the shell will run them.
+- **Shell commands** are parsed for embedded SQL: quoted SQL (`psql -c "..."`, `supabase db query "..."`), heredocs (`psql <<EOF`), `-f file.sql`, and migrations written from the shell (`cat > supabase/migrations/x.sql <<EOF`). A leading `cd dir &&` is followed, so relative paths resolve the way the shell will run them. A command that runs from a subfolder is checked with the rules of the project above it.
   - `supabase db reset` (local) is allowed. `--linked` and `--db-url` are denied.
   - `supabase db push` is denied while the migrations contain high findings. `--dry-run` is always allowed.
 - **Medium findings never block** with the default `failOn: "high"`. Neither does anything in `ignorePaths` or anything ignored with a reason.
@@ -113,6 +113,7 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
 - **A broken `supabase-guardrails.json` does not switch the checks off.** A typo in that file would otherwise make every hook call fail open.
   - If the file is not valid JSON, the hooks use the default settings.
   - If one setting has the wrong type, for example `"failOn": "never"`, only that setting falls back to its default.
+  - If a rule has a level that does not exist, for example `"hihg"`, that rule keeps its own severity.
   - Either way the problem is written to stderr, and Claude Code shows it to the user as a `systemMessage` on every hook call until the file is fixed.
   - `check` is stricter: it stops with exit code 2 and names the file, because you are there to fix it.
 - **Deduplication.** Cursor also runs Claude Code hooks from `.claude/settings.json`, so one tool call can reach the checker twice. The first call for a `tool_use_id` does the work and the other returns immediately.

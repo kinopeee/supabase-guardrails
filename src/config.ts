@@ -57,6 +57,15 @@ function readConfig(file: string, dir: string, onProblem?: (problem: string) => 
       drop("ignorePaths", "a list of strings");
     }
     if (raw.rules !== undefined && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+    // One mistyped level (`"hihg"`) would otherwise silence that rule: it has no rank, so it never blocks.
+    for (const [rule, level] of Object.entries(raw.rules ?? {})) {
+      if (SEVERITIES.includes(level as string) || level === "off") continue;
+      onProblem(`${file}: rule "${rule}" must be "high", "medium", "low" or "off". The rule's own severity is used.`);
+      raw = { ...raw, rules: { ...raw.rules } };
+      delete raw.rules[rule];
+    }
+    if (raw.baseline !== undefined && typeof raw.baseline !== "string") drop("baseline", "a file name");
+    if (raw.supabase !== undefined && typeof raw.supabase !== "boolean") drop("supabase", "true or false");
     if (raw.exposedSchemas !== undefined && !(Array.isArray(raw.exposedSchemas) && raw.exposedSchemas.every((s: unknown) => typeof s === "string"))) {
       drop("exposedSchemas", "a list of strings");
     }

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import type { Config } from "./config";
-import { findSupabaseRoot, migrationFiles } from "./project";
+import { findSupabaseRoot, isSupabaseProject, migrationFiles } from "./project";
 import { ruleInfo } from "./rules/catalog";
 import { SEVERITY_RANK, type Finding, type Severity } from "./types";
 
@@ -51,6 +51,22 @@ export function extractSql(command: string, cwd: string): string[] {
   return out.filter((s) => SQL_KEYWORDS.test(s));
 }
 
+/**
+ * The nearest folder at or above `dir` that is a Supabase project. A command often runs from a
+ * subfolder (`src/lib`, or after `cd docs`), which has no `supabase` folder of its own: without
+ * this walk the Supabase rules would be off there, and `psql -c "... disable row level security"`
+ * would pass.
+ */
+function supabaseProjectDir(dir: string): string | undefined {
+  let d = path.resolve(dir);
+  for (;;) {
+    if (isSupabaseProject(d)) return d;
+    const up = path.dirname(d);
+    if (up === d) return undefined;
+    d = up;
+  }
+}
+
 export async function analyzeSqlText(
   sql: string,
   cwd: string,
@@ -58,9 +74,10 @@ export async function analyzeSqlText(
   mode: { kind: "adhoc"; label: string } | { kind: "migration"; label: string; supabaseRoot: string },
 ): Promise<Finding[]> {
   if (mode.kind === "adhoc") {
-    const virtual = path.join(cwd, "__guardrails_adhoc__.sql");
+    const project = supabaseProjectDir(cwd) ?? cwd;
+    const virtual = path.join(project, "__guardrails_adhoc__.sql");
     const res = await runCheck({
-      cwd,
+      cwd: project,
       sqlFiles: [],
       otherFiles: [],
       config: { ...config, ignorePaths: [] },
