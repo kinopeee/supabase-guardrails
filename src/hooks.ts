@@ -98,7 +98,9 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const filePath: string | undefined = input.file_path ?? input.path ?? input.target_file;
   const normalizedTool = tool.toLowerCase();
   if (normalizedTool === "apply_patch") {
-    const patch = typeof input.patch === "string" ? input.patch : typeof input.diff === "string" ? input.diff : typeof input.input === "string" ? input.input : typeof input.content === "string" ? input.content : undefined;
+    const patch = typeof payload.tool_input === "string" && payload.tool_input.trimStart().startsWith("*** Begin Patch")
+      ? payload.tool_input
+      : typeof input.patch === "string" ? input.patch : typeof input.diff === "string" ? input.diff : typeof input.input === "string" ? input.input : typeof input.content === "string" ? input.content : undefined;
     if (!patch) return { kind: "none" };
     const files = parseApplyPatch(patch, root).filter((f) => isCheckable(f.filePath));
     if (files.length === 0) return { kind: "none" };

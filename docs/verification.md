@@ -111,7 +111,7 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 171 tests on Node 22 in CI. The committed CLI and `hook devin` are smoke-tested on Node 18, 20 and 22:
+`npm test` runs 172 tests on Node 22 in CI. The committed CLI and `hook devin` are smoke-tested on Node 18, 20 and 22:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
@@ -137,7 +137,7 @@ Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`.
 
 ## Devin
 
-A Devin cloud session (Ubuntu, Node 22) was used to capture the payloads Devin sends to hooks. Devin sends Claude-style `PreToolUse`/`PostToolUse` events, but the file tools are lowercase `write` and `edit`, shell is lowercase `exec`, patch-based edits can use `apply_patch` (listed in Devin's hook documentation), and shell commands use `tool_input.workdir` rather than `cwd`.
+A Devin cloud session (Ubuntu, Node 22) was used to capture the payloads Devin sends to hooks. Devin sends Claude-style `PreToolUse`/`PostToolUse` events, but the file tools are lowercase `write` and `edit`, shell is lowercase `exec`, patch-based edits can use `apply_patch` (listed in Devin's hook documentation), and shell commands use `tool_input.workdir` rather than `cwd`. The captured `apply_patch` payload used `tool_name: "apply_patch"` and put the patch directly in `tool_input` as a raw string, not an object.
 
 The original implementation did not block those payloads because it recognized only Claude's capitalized tool names. After adding the Devin dialect, the two captured dangerous payloads were replayed through `hook devin`:
 
@@ -146,7 +146,9 @@ The original implementation did not block those payloads because it recognized o
 | `write` of a migration creating a public table without RLS | `decision: "block"`, with the RLS fix in `reason` | 230 ms |
 | `exec` of `psql "$DATABASE_URL" -c "delete from public.profiles"` | `decision: "block"` | 70 ms |
 
-A separate live probe in the same cloud session confirmed that Devin enforces a hook denial. The probe used the Claude-compatible `permissionDecision: "deny"` form; the shipped Devin dialect uses Devin's documented top-level `decision: "block"` form.
+A separate live probe with another hook action in the same cloud session confirmed that Devin enforces a hook denial. The probe used the Claude-compatible `permissionDecision: "deny"` form; the shipped Devin dialect uses Devin's documented top-level `decision: "block"` form. This did not verify the raw-string `apply_patch` path.
+
+The first live `apply_patch` attempt was not blocked because the hook expected `tool_input` to be an object. The normalizer now accepts the captured raw-string envelope, and a regression test verifies that an unsafe patch is blocked and a fixed retry is allowed. The final live retest is pending.
 
 The `.devin-plugin` packaging was also installed as a personal plugin and tested in a fresh cloud session. The hook did fire, but the first version exited with `node: command not found`: Devin hook shells use a minimal `PATH` (`/usr/local/bin`, `/usr/bin` and similar), while Node.js was installed under `/opt/hostedtoolcache/node/...` and `~/.nvm/versions/node/...`. The hook environment did set both `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` to the uploaded plugin cache. The final launcher probes those Node.js locations; the exact plugin command was replayed with that restricted `PATH` and blocked the captured RLS-less migration payload.
 

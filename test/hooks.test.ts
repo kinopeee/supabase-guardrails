@@ -315,7 +315,7 @@ describe("Claude Code hooks", () => {
 });
 
 describe("Devin cloud hooks", () => {
-  function devin(tool: string, input: Record<string, unknown>, event: "PreToolUse" | "PostToolUse" = "PreToolUse"): string {
+  function devin(tool: string, input: Record<string, unknown> | string, event: "PreToolUse" | "PostToolUse" = "PreToolUse"): string {
     return JSON.stringify({
       hook_event_name: event,
       tool_name: tool,
@@ -378,6 +378,16 @@ describe("Devin cloud hooks", () => {
     const out = JSON.parse(r.stdout);
     expect(out.decision).toBe("block");
     expect(out.reason).toContain("rls_disabled_in_public");
+  });
+
+  it("checks the raw string apply_patch input captured from Devin cloud", async () => {
+    const file = path.join(project, "supabase/migrations/20240102000000_raw.sql");
+    const patch = (sql: string) => `*** Begin Patch\n*** Add File: ${file}\n+${sql.trimEnd().replaceAll("\n", "\n+")}\n*** End Patch\n`;
+    const blocked = await runHook(devin("apply_patch", patch(VULNERABLE)), { hint: "devin" });
+    expect(JSON.parse(blocked.stdout).decision).toBe("block");
+    expect(JSON.parse(blocked.stdout).reason).toContain("enable row level security");
+    const allowed = await runHook(devin("apply_patch", patch(FIXED)), { hint: "devin" });
+    expect(allowed.stdout).toBe("");
   });
 
   it("checks every checkable file in a multi-file apply_patch payload", async () => {

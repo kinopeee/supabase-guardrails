@@ -119,6 +119,7 @@ The Claude Code integration was verified by replaying payloads in the documented
 ## Devin specifics
 
 - Devin's tool names are lowercase `write`, `edit` and `exec`; `MultiEdit` is capitalized. Patch-based edits use `apply_patch` when the client exposes that tool. The normalizer accepts those names as aliases for Claude's `Write`, `Edit` and `Bash` payloads.
+- Devin may send `tool_input` for `apply_patch` as the raw patch string rather than an object with a `patch` field. The hook accepts both forms.
 - Devin passes the shell working directory as `tool_input.workdir`; `cwd` and `working_directory` are accepted too.
 - Devin sets `DEVIN_PROJECT_DIR` for command hooks. Project hooks are written to `.devin/hooks.v1.json` by `supabase-guardrails init --devin` (included in plain `init`).
 - The Devin plugin is `.devin-plugin/plugin.json` plus the root `hooks.json`. Its hook command uses `${PLUGIN_ROOT}/dist/cli.cjs`, so the plugin does not need an npm install step. Devin hook shells do not always include nvm or hosted-toolcache paths in `PATH`, so the launcher also probes those standard Node.js install locations.
