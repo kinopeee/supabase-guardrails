@@ -36,3 +36,33 @@ jobs:
         run: supabase db start
       - if: steps.detect.outputs.found == 'true'
         run: supabase db advisors --type security --fail-on error
+
+  permissions:
+    name: Supabase permission tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require database tests when Supabase is configured
+        id: tests
+        shell: bash
+        run: |
+          if [ ! -f supabase/config.toml ]; then
+            echo "::notice::No supabase/config.toml; database permissions were not tested."
+            exit 0
+          fi
+          if [ ! -d supabase/tests ] || [ -z "$(find supabase/tests -type f -name '*.sql' -print -quit)" ]; then
+            echo "::error::Add pgTAP permission tests under supabase/tests/database/. Test allowed owner access and denied cross-user access. See https://github.com/kinopeee/supabase-guardrails/blob/main/docs/ci.md#permission-tests-in-your-app"
+            exit 1
+          fi
+          echo "found=true" >> "$GITHUB_OUTPUT"
+      - if: steps.tests.outputs.found == 'true'
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.72.7
+      - if: steps.tests.outputs.found == 'true'
+        run: supabase db start
+      - if: steps.tests.outputs.found == 'true'
+        run: supabase test db
+      - if: always() && steps.tests.outputs.found == 'true'
+        run: supabase stop --no-backup

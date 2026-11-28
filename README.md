@@ -141,6 +141,14 @@ Exit code 1 means findings at or above `--fail-on` (default `high`) remain.
 
 Without the action: `npx --yes supabase-guardrails@0 check --format github`. The generated workflow also runs Supabase's own `supabase db advisors --type security --fail-on error` on a throwaway local database. That job is recommended, because it sees what a static check cannot.
 
+For working CI and cross-user permission tests, see the
+[demo database tests](docs/ci.md#this-repository-demo-safety-and-permission-tests).
+They run the real demo migrations in a local Supabase database and check both
+allowed and denied operations, without production credentials.
+For your own app, `init --ci` also includes a permission-test job; you must add
+tests for your tables. [Follow the setup guide](docs/ci.md#permission-tests-in-your-app).
+Installing the agent plugin alone does not install CI or verify your app's permissions.
+
 ## When a finding is intentional
 
 - **Fix it.** Every finding includes SQL you can paste.

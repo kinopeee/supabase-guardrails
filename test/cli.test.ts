@@ -85,6 +85,52 @@ describe("CLI (bundled dist/cli.cjs)", () => {
 });
 
 describe("init", () => {
+  it("ships permission-test CI and rejects a configured project with no SQL tests", () => {
+    const dir = copyFixture("good");
+    try {
+      expect(cli(["init", "--ci"], dir).code).toBe(0);
+      const workflow = path.join(dir, ".github/workflows/supabase-guardrails.yml");
+      const text = fs.readFileSync(workflow, "utf8");
+      expect(text).toBe(fs.readFileSync(path.join(__dirname, "../templates/github-workflow.yml"), "utf8"));
+      expect(text).toContain("run: supabase test db");
+      expect(text).toContain("version: 2.72.7");
+      expect(text).toContain("run: supabase stop --no-backup");
+
+      const prerequisite = text.match(/id: tests\n        shell: bash\n        run: \|\n((?:          .*\n)+)/)?.[1];
+      expect(prerequisite).toBeDefined();
+      const script = prerequisite!.replace(/^          /gm, "");
+      const output = path.join(dir, "github-output");
+      const check = () => spawnSync("bash", ["-e", "-c", script], {
+        cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: output },
+      });
+      const missing = check();
+      expect(missing.status).toBe(1);
+      expect(missing.stdout).toContain("Add pgTAP permission tests");
+      expect(fs.existsSync(output)).toBe(false);
+
+      const tests = path.join(dir, "supabase/tests/database");
+      fs.mkdirSync(tests, { recursive: true });
+      fs.writeFileSync(path.join(tests, "README.md"), "Not a database test");
+      expect(check().status).toBe(1);
+      fs.writeFileSync(path.join(tests, "permissions.test.sql"), "select 1;\n");
+      expect(check().status).toBe(0);
+      expect(fs.readFileSync(output, "utf8")).toBe("found=true\n");
+
+      fs.unlinkSync(output);
+      fs.unlinkSync(path.join(dir, "supabase/config.toml"));
+      const absent = check();
+      expect(absent.status).toBe(0);
+      expect(absent.stdout).toContain("permissions were not tested");
+      expect(fs.existsSync(output)).toBe(false);
+
+      fs.writeFileSync(workflow, "# My existing workflow\n");
+      expect(cli(["init", "--ci"], dir).code).toBe(0);
+      expect(fs.readFileSync(workflow, "utf8")).toBe("# My existing workflow\n");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("adds hooks, rules and CI, and is idempotent", () => {
     const dir = copyFixture("good");
     fs.mkdirSync(path.join(dir, ".cursor"));
