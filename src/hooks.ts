@@ -7,7 +7,7 @@ import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, visitedDirs, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude";
@@ -203,7 +203,8 @@ function ensureStateDir(): string {
  */
 type FileState = [mtimeMs: number, size: number, sha1: string];
 /** A finding by fingerprint, and by rule and message so it is still recognized after its file is renamed. */
-type KnownFinding = [fingerprint: string, key: string, severity: Finding["severity"]];
+/** `dir` is the folder of the finding's file: an old finding can only stand in for a renamed one if its folder was re-checked. */
+type KnownFinding = [fingerprint: string, key: string, severity: Finding["severity"], dir: string];
 const MAX_HASHED_BYTES = 512 * 1024;
 
 function findingKey(f: Finding): string {
@@ -255,13 +256,13 @@ async function saveShellSnapshot(payload: any, root: string, cwd: string, comman
     // the command may create the first migration there. Supabase folders anywhere under the root
     // are watched too, because a command can name a file by path without entering its folder.
     const dirs = new Set<string>([path.resolve(root), ...nestedSupabaseRoots(root)]);
-    for (const start of [cwd, ...visitedDirs(command.replace(/\\\n/g, " "), cwd, true)]) {
+    for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
       if (sb) dirs.add(sb);
     }
     const files = watchedFiles([...dirs]);
-    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f), f.severity]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f), f.severity, path.dirname(path.resolve(root, f.file))]);
     const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known };
     ensureStateDir();
     fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 0o600 });
@@ -313,7 +314,8 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return undefined;
-      const after = watchedFiles(before.dirs);
+      // Search again for nested supabase folders: the command may have created one without a cd.
+      const after = watchedFiles([...new Set([...before.dirs, ...nestedSupabaseRoots(before.root)])]);
       // Changed, new and deleted files: deleting the migration that enabled RLS opens the table too.
       const changed = [...new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
@@ -324,25 +326,36 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const touched = new Set(changed.map((f) => path.dirname(f)));
       const recheck = Object.keys(after).filter((f) => touched.has(path.dirname(f)));
       const now = await checkWatchedFiles(recheck, before.root);
-      // A finding is old when its fingerprint was there before, or, for a renamed file (the path is
-      // part of the fingerprint), when the same rule and message were there and are not accounted for yet.
-      // A known finding whose severity went up is new too: the same view statement turns from a
-      // warning into an RLS bypass once the table it reads gets RLS.
-      const knownPrints = new Map((before.known ?? []).map((k) => [k[0], k[2]]));
-      const unmatched = new Map<string, number>();
-      for (const [, key] of before.known ?? []) unmatched.set(key, (unmatched.get(key) ?? 0) + 1);
+      // A finding is old when its fingerprint was there before with at least the same severity.
+      // A known finding whose severity went up is new: the same view statement turns from a warning
+      // into an RLS bypass once the table it reads gets RLS.
+      const rank = (sev: Finding["severity"] | undefined): number => (sev ? SEVERITY_RANK[sev] : SEVERITY_RANK.high);
+      const known = before.known ?? [];
+      const knownPrints = new Map(known.map((k) => [k[0], k[2]]));
+      const nowPrints = new Set(now.map((f) => f.fingerprint));
+      // The path is part of the fingerprint, so a renamed file gives new fingerprints. Old findings
+      // from the re-checked folders that are gone under their old fingerprint can stand in for
+      // them, one for one, by rule and message. Findings from folders that were not re-checked
+      // cannot: they are still there and say nothing about this change.
+      const gone = new Map<string, number[]>();
+      for (const [print, key, sev, dir] of known) {
+        if (nowPrints.has(print) || !touched.has(dir)) continue;
+        gone.set(key, [...(gone.get(key) ?? []), rank(sev)]);
+      }
       const fresh: Finding[] = [];
       for (const f of now) {
-        if (!knownPrints.has(f.fingerprint)) continue;
-        unmatched.set(findingKey(f), (unmatched.get(findingKey(f)) ?? 0) - 1);
-        const was = knownPrints.get(f.fingerprint);
-        if (was && SEVERITY_RANK[f.severity] > SEVERITY_RANK[was]) fresh.push(f);
-      }
-      for (const f of now) {
-        if (knownPrints.has(f.fingerprint)) continue;
-        const left = unmatched.get(findingKey(f)) ?? 0;
-        if (left > 0) unmatched.set(findingKey(f), left - 1);
-        else fresh.push(f);
+        if (knownPrints.has(f.fingerprint)) {
+          if (SEVERITY_RANK[f.severity] > rank(knownPrints.get(f.fingerprint))) fresh.push(f);
+          continue;
+        }
+        const ranks = gone.get(findingKey(f)) ?? [];
+        // Prefer an old finding that was at least as severe; otherwise this one got worse while moving.
+        const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
+        if (i >= 0) ranks.splice(i, 1);
+        else {
+          if (ranks.length > 0) ranks.pop();
+          fresh.push(f);
+        }
       }
       const findings = fresh.filter((f) => f.severity !== "low");
       const files = [...new Set(findings.map((f) => f.file))];

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runHook } from "../src/hooks";
+import { possibleDirs } from "../src/shell";
 import { FIXTURES } from "./helpers";
 
 const INIT_SQL = `create table public.todos (
@@ -487,6 +488,45 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     fs.writeFileSync(migration("20240104000000_more.sql"), "-- placeholder\n");
     const out = await bashThenPost("python3 annotate.py", () => fs.appendFileSync(migration("20240104000000_more.sql"), "-- note\n"));
     expect(out).toBeUndefined();
+  });
+
+  it("finds a nested supabase folder that the command created without entering it", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    const out = await bashThenPost("python3 setup.py apps/web", () => {
+      fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
+    });
+    expect(out.decision).toBe("block");
+  });
+
+  it("does not let a known problem in another project hide the same problem copied into this one", async () => {
+    const legacy = "create table public.legacy (id int);\n";
+    for (const name of ["a", "b"]) fs.mkdirSync(path.join(project, "apps", name, "supabase", "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(project, "apps", "a", "supabase", "migrations", "20240101000000_legacy.sql"), legacy);
+    const copy = path.join(project, "apps", "b", "supabase", "migrations", "20240101000000_legacy.sql");
+    const out = await bashThenPost("cp apps/a/supabase/migrations/*.sql apps/b/supabase/migrations/", () => fs.writeFileSync(copy, legacy));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/b/supabase/migrations/20240101000000_legacy.sql");
+  });
+
+  it("reports a renamed migration whose known problem became more severe in the same command", async () => {
+    const config = path.join(project, "supabase-guardrails.json");
+    fs.writeFileSync(config, JSON.stringify({ rules: { rls_disabled_in_public: "medium" } }));
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("python3 reorganize.py", () => {
+      fs.renameSync(migration("20240101500000_old.sql"), migration("20240101500001_old.sql"));
+      fs.writeFileSync(config, "{}");
+    });
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("public.legacy");
+  });
+
+  it("resolves a cd after a subshell from the starting directory as well", () => {
+    const dirs = possibleDirs("(cd apps/a && pwd); cd apps/b && python3 setup.py", "/repo");
+    expect(dirs).toContain("/repo/apps/a");
+    expect(dirs).toContain("/repo/apps/b");
+    expect(possibleDirs("git -C apps/a pull && cd apps/b", "/repo")).toEqual(["/repo", "/repo/apps/a", "/repo/apps/b"]);
   });
 
   it("does not report old problems as new when a migration is renamed", async () => {

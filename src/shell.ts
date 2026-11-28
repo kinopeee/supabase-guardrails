@@ -87,23 +87,45 @@ export async function analyzeSqlText(
 
 const CD_STRICT = /(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g;
 /** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
-const CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
+const CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
 
-/**
- * Every directory a command works in, in order: the starting one, then each `cd` target.
- * `loose` also follows forms whose effect ends with a subshell; use it to decide what to watch,
- * not to resolve the paths in the rest of the command.
- */
-export function visitedDirs(command: string, cwd: string, loose = false): string[] {
+function cdTarget(raw: string): string | undefined {
+  const target = raw.replace(/^["']|["']$/g, "");
+  return target === "-" || target.startsWith("~") || target.includes("$") ? undefined : target;
+}
+
+/** Every directory a command works in, in order: the starting one, then each `cd` target. */
+export function visitedDirs(command: string, cwd: string): string[] {
   const dirs = [cwd];
   let dir = cwd;
-  for (const m of command.matchAll(loose ? CD_LOOSE : CD_STRICT)) {
-    const target = m[1].replace(/^["']|["']$/g, "");
-    if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
+  for (const m of command.matchAll(CD_STRICT)) {
+    const target = cdTarget(m[1]);
+    if (target === undefined) continue;
     dir = path.resolve(dir, target);
     dirs.push(dir);
   }
   return dirs;
+}
+
+/**
+ * Directories a command may work in, for deciding what to watch. It also follows forms whose effect
+ * is temporary (subshells, pushd/popd, `git -C`). We do not parse the shell, so we cannot tell when
+ * such a move ends: each target is resolved both from the starting directory and from the previous
+ * target, and both are returned. Watching a folder too many is harmless.
+ */
+export function possibleDirs(command: string, cwd: string): string[] {
+  const dirs = new Set([cwd]);
+  let dir = cwd;
+  for (const m of command.matchAll(CD_LOOSE)) {
+    const target = cdTarget(m[2]);
+    if (target === undefined) continue;
+    dirs.add(path.resolve(cwd, target));
+    const next = path.resolve(dir, target);
+    dirs.add(next);
+    // `git -C` does not move the shell.
+    if (m[1]) dir = next;
+  }
+  return [...dirs];
 }
 
 /** Agents prefix most commands with `cd <dir> &&`; paths in the rest of the command are relative to that. */

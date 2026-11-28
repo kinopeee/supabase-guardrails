@@ -41,6 +41,7 @@ Watched files:
 - `supabase/migrations/*.sql`. The `supabase` folder is searched in the project root and up to three folders below it (for example `apps/web/supabase`), from the shell's current directory, and from every directory the command enters with `cd`, `pushd` or `git -C`.
 - `.env` and `.env.*` in those same directories, and next to the `supabase` folder.
 - A directory without a `supabase` folder is watched too, so the first migration a command creates there is checked.
+- After the command, the project is searched again for new `supabase` folders, so one that the command created by path is checked as well.
 
 Good to know:
 

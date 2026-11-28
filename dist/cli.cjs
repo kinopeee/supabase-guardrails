@@ -5144,17 +5144,34 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
 var CD_STRICT = /(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g;
-var CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
-function visitedDirs(command, cwd, loose = false) {
+var CD_LOOSE = /(?:(?:^|&&|;|\||\n|\(|\{)\s*(cd|pushd)|\bgit\s+-C)\s+("[^"]+"|'[^']+'|[^\s;&|)}]+)/g;
+function cdTarget(raw) {
+  const target = raw.replace(/^["']|["']$/g, "");
+  return target === "-" || target.startsWith("~") || target.includes("$") ? void 0 : target;
+}
+function visitedDirs(command, cwd) {
   const dirs = [cwd];
   let dir = cwd;
-  for (const m of command.matchAll(loose ? CD_LOOSE : CD_STRICT)) {
-    const target = m[1].replace(/^["']|["']$/g, "");
-    if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
+  for (const m of command.matchAll(CD_STRICT)) {
+    const target = cdTarget(m[1]);
+    if (target === void 0) continue;
     dir = path6.resolve(dir, target);
     dirs.push(dir);
   }
   return dirs;
+}
+function possibleDirs(command, cwd) {
+  const dirs = /* @__PURE__ */ new Set([cwd]);
+  let dir = cwd;
+  for (const m of command.matchAll(CD_LOOSE)) {
+    const target = cdTarget(m[2]);
+    if (target === void 0) continue;
+    dirs.add(path6.resolve(cwd, target));
+    const next = path6.resolve(dir, target);
+    dirs.add(next);
+    if (m[1]) dir = next;
+  }
+  return [...dirs];
 }
 function effectiveCwd(command, cwd) {
   const dirs = visitedDirs(command, cwd);
@@ -5384,13 +5401,13 @@ async function saveShellSnapshot(payload, root, cwd, command) {
   if (!payload.tool_use_id) return;
   try {
     const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...nestedSupabaseRoots(root)]);
-    for (const start of [cwd, ...visitedDirs(command.replace(/\\\n/g, " "), cwd, true)]) {
+    for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
       if (sb) dirs.add(sb);
     }
     const files = watchedFiles([...dirs]);
-    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity, path7.dirname(path7.resolve(root, f.file))]);
     const snapshot = { root, dirs: [...dirs], files, known };
     ensureStateDir();
     fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
@@ -5438,7 +5455,7 @@ async function evaluate(action, root, payload) {
     case "postshell": {
       const before = takeShellSnapshot(payload);
       if (!before) return void 0;
-      const after = watchedFiles(before.dirs);
+      const after = watchedFiles([.../* @__PURE__ */ new Set([...before.dirs, ...nestedSupabaseRoots(before.root)])]);
       const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
         const was = before.files[f];
         const now2 = after[f];
@@ -5448,21 +5465,28 @@ async function evaluate(action, root, payload) {
       const touched = new Set(changed.map((f) => path7.dirname(f)));
       const recheck = Object.keys(after).filter((f) => touched.has(path7.dirname(f)));
       const now = await checkWatchedFiles(recheck, before.root);
-      const knownPrints = new Map((before.known ?? []).map((k) => [k[0], k[2]]));
-      const unmatched = /* @__PURE__ */ new Map();
-      for (const [, key2] of before.known ?? []) unmatched.set(key2, (unmatched.get(key2) ?? 0) + 1);
+      const rank = (sev) => sev ? SEVERITY_RANK[sev] : SEVERITY_RANK.high;
+      const known = before.known ?? [];
+      const knownPrints = new Map(known.map((k) => [k[0], k[2]]));
+      const nowPrints = new Set(now.map((f) => f.fingerprint));
+      const gone = /* @__PURE__ */ new Map();
+      for (const [print, key2, sev, dir] of known) {
+        if (nowPrints.has(print) || !touched.has(dir)) continue;
+        gone.set(key2, [...gone.get(key2) ?? [], rank(sev)]);
+      }
       const fresh = [];
       for (const f of now) {
-        if (!knownPrints.has(f.fingerprint)) continue;
-        unmatched.set(findingKey(f), (unmatched.get(findingKey(f)) ?? 0) - 1);
-        const was = knownPrints.get(f.fingerprint);
-        if (was && SEVERITY_RANK[f.severity] > SEVERITY_RANK[was]) fresh.push(f);
-      }
-      for (const f of now) {
-        if (knownPrints.has(f.fingerprint)) continue;
-        const left = unmatched.get(findingKey(f)) ?? 0;
-        if (left > 0) unmatched.set(findingKey(f), left - 1);
-        else fresh.push(f);
+        if (knownPrints.has(f.fingerprint)) {
+          if (SEVERITY_RANK[f.severity] > rank(knownPrints.get(f.fingerprint))) fresh.push(f);
+          continue;
+        }
+        const ranks = gone.get(findingKey(f)) ?? [];
+        const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
+        if (i >= 0) ranks.splice(i, 1);
+        else {
+          if (ranks.length > 0) ranks.pop();
+          fresh.push(f);
+        }
       }
       const findings = fresh.filter((f) => f.severity !== "low");
       const files = [...new Set(findings.map((f) => f.file))];
