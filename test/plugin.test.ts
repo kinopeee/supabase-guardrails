@@ -48,6 +48,10 @@ describe("plugin packaging", () => {
   it("the skill has name and description frontmatter", () => {
     const skill = read("skills/supabase-db-safety/SKILL.md");
     expect(skill).toMatch(/^---\nname: supabase-db-safety\ndescription: .+\n---/);
+    expect(skill).toContain("own tables and access requirements");
+    expect(skill).toContain("supabase test db");
+    expect(skill).toContain("permissions are unverified");
+    expect(skill).toContain("assert affected row counts and stored values");
   });
 
   it("the Cursor plugin hook command works from the plugin root", () => {

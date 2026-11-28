@@ -30,6 +30,12 @@ git add -A && git commit -m "Add database guardrails"   # 3. commit; restart Cur
 
 Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 
+For CI plus instructions to write permission tests for **your app's own tables**,
+run `npx supabase-guardrails init --ci --rules`. The rules tell the agent to confirm
+access requirements, test allowed and denied operations in a local database, and
+report anything unverified. They guide the agent; they do not generate tests or
+guarantee coverage. See [permission-test setup](docs/ci.md#permission-tests-in-your-app).
+
 Existing project with many findings? Run `npx supabase-guardrails baseline` once and only new problems will be reported.
 
 ## What it looks like
@@ -140,6 +146,14 @@ Exit code 1 means findings at or above `--fail-on` (default `high`) remain.
 ```
 
 Without the action: `npx --yes supabase-guardrails@0 check --format github`. The generated workflow also runs Supabase's own `supabase db advisors --type security --fail-on error` on a throwaway local database. That job is recommended, because it sees what a static check cannot.
+
+For working CI and cross-user permission tests, see the
+[demo database tests](docs/ci.md#this-repository-demo-safety-and-permission-tests).
+They run the real demo migrations in a local Supabase database and check both
+allowed and denied operations, without production credentials.
+For your own app, `init --ci` also includes a permission-test job; you must add
+tests for your tables. [Follow the setup guide](docs/ci.md#permission-tests-in-your-app).
+Installing the agent plugin alone does not install CI or verify your app's permissions.
 
 ## When a finding is intentional
 

@@ -3,3 +3,5 @@ coverage/
 .DS_Store
 *.log
 /bench/real-world/cache/
+examples/demo-app/supabase/.temp/
+examples/demo-app/supabase/.branches/

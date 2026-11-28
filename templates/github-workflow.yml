@@ -20,19 +20,53 @@ jobs:
 
   advisors:
     # Recommended: Supabase's own Security Advisor (splinter) on a throwaway local database
-    # built from your migrations. It sees things a static check cannot. Needs supabase/config.toml.
+    # built from your migrations. It sees things a static check cannot. Needs a Supabase config.
     name: Supabase Security Advisor
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - id: detect
         run: |
-          if [ -f supabase/config.toml ]; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "No supabase/config.toml, skipping."; fi
+          if [ -f supabase/config.toml ] || [ -f supabase/config.json ] || [ -f supabase/config.jsonc ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No Supabase config; Security Advisor was not run."
+          fi
       - if: steps.detect.outputs.found == 'true'
         uses: supabase/setup-cli@v1
         with:
-          version: latest
+          version: 3.4.0
       - if: steps.detect.outputs.found == 'true'
         run: supabase db start
       - if: steps.detect.outputs.found == 'true'
         run: supabase db advisors --type security --fail-on error
+
+  permissions:
+    name: Supabase permission tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require database tests when Supabase is configured
+        id: tests
+        shell: bash
+        run: |
+          if [ ! -f supabase/config.toml ] && [ ! -f supabase/config.json ] && [ ! -f supabase/config.jsonc ]; then
+            echo "::notice::No Supabase config; database permissions were not tested."
+            exit 0
+          fi
+          if [ ! -d supabase/tests ] || [ -z "$(find supabase/tests -type f \( -name '*.sql' -o -name '*.pg' \) -print -quit)" ]; then
+            echo "::error::Add pgTAP permission tests (.sql or .pg) under supabase/tests/database/. Test allowed owner access and denied cross-user access. See https://github.com/kinopeee/supabase-guardrails/blob/main/docs/ci.md#permission-tests-in-your-app"
+            exit 1
+          fi
+          echo "found=true" >> "$GITHUB_OUTPUT"
+      - if: steps.tests.outputs.found == 'true'
+        uses: supabase/setup-cli@v1
+        with:
+          version: 3.4.0
+      - if: steps.tests.outputs.found == 'true'
+        run: supabase db start
+      - if: steps.tests.outputs.found == 'true'
+        run: supabase test db
+      - if: always() && steps.tests.outputs.found == 'true'
+        run: supabase stop --no-backup

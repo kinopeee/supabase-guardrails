@@ -85,6 +85,88 @@ describe("CLI (bundled dist/cli.cjs)", () => {
 });
 
 describe("init", () => {
+  it("installs and upgrades application permission instructions with CI and rules", () => {
+    const dir = copyFixture("good");
+    try {
+      const before = "# My app\n\nKeep my setup instructions.\n\n";
+      const after = "\n\nKeep my deployment instructions.\n";
+      for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+        fs.writeFileSync(path.join(dir, name), `${before}<!-- supabase-guardrails:start -->\nOld rules\n<!-- supabase-guardrails:end -->${after}`);
+      }
+      expect(cli(["init", "--ci", "--rules"], dir).code).toBe(0);
+      const rules = fs.readFileSync(path.join(__dirname, "../templates/agent-rules.md"), "utf8");
+      expect(rules).toContain("### Application-specific permission tests");
+      expect(rules).toContain("supabase test db");
+      expect(rules).toContain("assert affected row counts and stored values");
+      for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+        expect(fs.readFileSync(path.join(dir, name), "utf8")).toBe(`${before}<!-- supabase-guardrails:start -->\n${rules.trim()}\n<!-- supabase-guardrails:end -->${after}`);
+      }
+      expect(fs.existsSync(path.join(dir, ".github/workflows/supabase-guardrails.yml"))).toBe(true);
+      expect(cli(["init", "--ci", "--rules"], dir).stdout).toContain("Nothing changed.");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ships permission-test CI and rejects a configured project with no SQL tests", () => {
+    const dir = copyFixture("good");
+    try {
+      expect(cli(["init", "--ci"], dir).code).toBe(0);
+      const workflow = path.join(dir, ".github/workflows/supabase-guardrails.yml");
+      const text = fs.readFileSync(workflow, "utf8");
+      expect(text).toBe(fs.readFileSync(path.join(__dirname, "../templates/github-workflow.yml"), "utf8"));
+      expect(text).toContain("run: supabase test db");
+      expect(text).toContain("version: 3.4.0");
+      expect(text).toContain("run: supabase stop --no-backup");
+
+      const prerequisite = text.match(/id: tests\n        shell: bash\n        run: \|\n((?:          .*\n)+)/)?.[1];
+      expect(prerequisite).toBeDefined();
+      const script = prerequisite!.replace(/^          /gm, "");
+      const output = path.join(dir, "github-output");
+      const check = () => spawnSync("bash", ["-e", "-c", script], {
+        cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: output },
+      });
+      const missing = check();
+      expect(missing.status).toBe(1);
+      expect(missing.stdout).toContain("Add pgTAP permission tests");
+      expect(fs.existsSync(output)).toBe(false);
+
+      const tests = path.join(dir, "supabase/tests/database");
+      fs.mkdirSync(tests, { recursive: true });
+      fs.writeFileSync(path.join(tests, "README.md"), "Not a database test");
+      expect(check().status).toBe(1);
+      fs.writeFileSync(path.join(tests, "permissions.test.sql"), "select 1;\n");
+      expect(check().status).toBe(0);
+      expect(fs.readFileSync(output, "utf8")).toBe("found=true\n");
+
+      fs.renameSync(path.join(tests, "permissions.test.sql"), path.join(tests, "permissions.test.pg"));
+      for (const config of ["config.json", "config.jsonc"]) {
+        fs.renameSync(path.join(dir, "supabase/config.toml"), path.join(dir, "supabase", config));
+        fs.rmSync(output, { force: true });
+        expect(check().status).toBe(0);
+        expect(fs.readFileSync(output, "utf8")).toBe("found=true\n");
+        fs.unlinkSync(path.join(tests, "permissions.test.pg"));
+        fs.rmSync(output, { force: true });
+        expect(check().status).toBe(1);
+        expect(fs.existsSync(output)).toBe(false);
+        fs.writeFileSync(path.join(tests, "permissions.test.pg"), "select 1;\n");
+        fs.renameSync(path.join(dir, "supabase", config), path.join(dir, "supabase/config.toml"));
+      }
+
+      fs.unlinkSync(path.join(dir, "supabase/config.toml"));
+      const absent = check();
+      expect(absent.status).toBe(0);
+      expect(absent.stdout).toContain("permissions were not tested");
+      expect(fs.existsSync(output)).toBe(false);
+
+      fs.writeFileSync(workflow, "# My existing workflow\n");
+      expect(cli(["init", "--ci"], dir).code).toBe(0);
+      expect(fs.readFileSync(workflow, "utf8")).toBe("# My existing workflow\n");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("adds hooks, rules and CI, and is idempotent", () => {
     const dir = copyFixture("good");
     fs.mkdirSync(path.join(dir, ".cursor"));
@@ -111,6 +193,9 @@ describe("init", () => {
     expect(agents.startsWith("# My app")).toBe(true);
     expect(agents.match(/supabase-guardrails:start/g)).toHaveLength(1);
     expect(fs.existsSync(path.join(dir, ".cursor", "rules", "supabase-db-safety.mdc"))).toBe(true);
+    for (const name of ["AGENTS.md", "CLAUDE.md", ".cursor/rules/supabase-db-safety.mdc"]) {
+      expect(fs.readFileSync(path.join(dir, name), "utf8")).toContain("### Application-specific permission tests");
+    }
     expect(fs.existsSync(path.join(dir, ".github", "workflows", "supabase-guardrails.yml"))).toBe(true);
   });
 

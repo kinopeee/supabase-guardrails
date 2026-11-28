@@ -1,0 +1,45 @@
+name: Database safety
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: Demo migration safety
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the demo, not the intentionally unsafe fixtures
+        uses: ./
+        with:
+          path: examples/demo-app
+          fail-on: high
+          args: --no-baseline
+
+  permissions:
+    name: Demo database permissions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: examples/demo-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.72.7
+      - name: Start a throwaway local database and apply migrations
+        run: supabase db start
+      - name: Test access as authenticated users and anonymous visitors
+        run: supabase test db
+      - name: Remove the throwaway database
+        if: always()
+        run: supabase stop --no-backup
