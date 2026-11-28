@@ -1,6 +1,6 @@
 ---
 name: supabase-db-safety
-description: Write safe Supabase/Postgres migrations, RLS policies and key handling, and respond to supabase-guardrails hook blocks. Use when creating or changing tables, policies, functions, views, migrations or Supabase keys, or when a supabase-guardrails hook blocked or warned about an action.
+description: Write safe Supabase/Postgres migrations, RLS policies, application-specific permission tests and key handling. Use when setting up guardrails or database CI, creating or changing tables, grants, policies, functions, views, migrations or Supabase keys, or responding to a supabase-guardrails hook block.
 ---
 
 # Supabase database safety
@@ -74,3 +74,36 @@ If a secret key was ever in browser code, a public env var, or git history, tell
 ## Before finishing
 
 Run `npx supabase-guardrails check` and fix every high finding. If the user has a linked database, suggest `supabase db advisors --type security` too.
+
+## Verify this application's permissions
+
+Passing hooks or static checks does not verify access control. When adopting
+guardrails or changing tables, grants or policies, add or update pgTAP tests for
+the application's **own tables and access requirements**. Do not copy the demo
+tests unchanged or treat the demo's passing results as evidence for this app.
+
+1. Read the real migrations and product requirements. List which roles may
+   SELECT, INSERT, UPDATE and DELETE each affected table: public, owner-only or
+   team/shared. Ask the user about unclear requirements before designing tests.
+   Existing policies alone do not establish the intended permissions.
+2. Create tests under `supabase/tests/database/` (`.sql` or `.pg`). Check allowed
+   owner/member operations and denied access by another user or tenant, forged
+   ownership on INSERT/UPDATE, and anonymous access. Shared data needs a member
+   and non-member; intentionally public reads must still succeed.
+3. Set up fixtures with privileged access if needed, then switch to
+   `authenticated` or `anon` with appropriate JWT claims for assertions. Do not
+   run assertions as postgres, a table owner or `service_role`. Use a transaction
+   and rollback. Never weaken policies, disable RLS or add test-only grants.
+4. Use an isolated, disposable local Supabase project with the application's real
+   migrations and the CLI version pinned by CI. Run `supabase db start`, then
+   `supabase test db`; stop that disposable project with `supabase stop --no-backup`.
+   Never use hosted databases, production credentials, `--linked` or remote
+   `--db-url` for these tests.
+5. Install project instructions and CI with `npx supabase-guardrails init --ci --rules`
+   (plain `init` also installs agent hooks). Inspect existing workflows: init
+   preserves them rather than adding missing jobs. Ensure CI actually runs
+   `supabase test db` and the static guardrail check.
+6. Report tested tables/operations, results and gaps. If Docker, the local
+   database or tests are unavailable, explicitly say permissions are unverified.
+   Missing/skipped tests are not a pass. SQL-role tests do not verify JWT
+   validation or application HTTP endpoints.

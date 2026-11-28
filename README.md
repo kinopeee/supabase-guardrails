@@ -30,6 +30,12 @@ git add -A && git commit -m "Add database guardrails"   # 3. commit; restart Cur
 
 Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 
+For CI plus instructions to write permission tests for **your app's own tables**,
+run `npx supabase-guardrails init --ci --rules`. The rules tell the agent to confirm
+access requirements, test allowed and denied operations in a local database, and
+report anything unverified. They guide the agent; they do not generate tests or
+guarantee coverage. See [permission-test setup](docs/ci.md#permission-tests-in-your-app).
+
 Existing project with many findings? Run `npx supabase-guardrails baseline` once and only new problems will be reported.
 
 ## What it looks like

@@ -117,11 +117,14 @@ Do not pass `--linked` or a hosted database URL.
 Installing an agent plugin protects supported agent actions. **It does not
 install CI into your application or verify your application's permissions.**
 
-1. Run `npx supabase-guardrails init --ci` in your application's repository root.
+1. Run `npx supabase-guardrails init --ci --rules` in your application's repository root.
    The generated workflow includes static checks, the Security Advisor and
    **Supabase permission tests** using CLI 3.4.0 (TOML/JSON/JSONC config support).
    Use the same CLI version locally; the demo above retains its tested v2 setup.
    Commit the workflow.
+   The rules added to `AGENTS.md` and `CLAUDE.md` tell the agent to write tests
+   for your own tables, ask about unclear access requirements, and report
+   untested permissions. `--ci` alone installs only the workflow.
 2. Decide which data is public, owner-only or shared with a team. Ask your agent
    to write pgTAP tests under `supabase/tests/database/`, using your **real
    migrations and access rules**. The demo tests above are a worked example, not
@@ -134,11 +137,19 @@ install CI into your application or verify your application's permissions.**
    workflow alone does not prevent a maintainer from merging a failed check.
 
 If the package is not installed, a local clone also works:
-`node /path/to/supabase-guardrails/dist/cli.cjs init --ci`, run from your app root.
+`node /path/to/supabase-guardrails/dist/cli.cjs init --ci --rules`, run from your app root.
 Existing workflow files are preserved by `init`; compare yours with the
 [current template](../templates/github-workflow.yml) and add its `permissions`
 job manually when upgrading. For a monorepo, adapt the paths and working
 directory to the application's Supabase folder.
+
+The Cursor plugin rule and the `supabase-db-safety` plugin skill carry these
+permission-testing requirements too. They guide the agent; they do not create
+tests or enforce coverage automatically. Update/reload installed plugins to get
+the new instructions. For project rules, rerun `init --rules` to update the
+managed sections of `AGENTS.md` and `CLAUDE.md` while keeping other instructions.
+Existing Cursor rule files are preserved; compare them with the current plugin
+rule when upgrading.
 
 **No tests is not a pass.** In a project with a Supabase config, the generated
 permission job fails with setup instructions when it finds no `.sql` or `.pg`

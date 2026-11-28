@@ -85,6 +85,28 @@ describe("CLI (bundled dist/cli.cjs)", () => {
 });
 
 describe("init", () => {
+  it("installs and upgrades application permission instructions with CI and rules", () => {
+    const dir = copyFixture("good");
+    try {
+      const before = "# My app\n\nKeep my setup instructions.\n\n";
+      const after = "\n\nKeep my deployment instructions.\n";
+      for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+        fs.writeFileSync(path.join(dir, name), `${before}<!-- supabase-guardrails:start -->\nOld rules\n<!-- supabase-guardrails:end -->${after}`);
+      }
+      expect(cli(["init", "--ci", "--rules"], dir).code).toBe(0);
+      const rules = fs.readFileSync(path.join(__dirname, "../templates/agent-rules.md"), "utf8");
+      expect(rules).toContain("### Application-specific permission tests");
+      expect(rules).toContain("supabase test db");
+      for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+        expect(fs.readFileSync(path.join(dir, name), "utf8")).toBe(`${before}<!-- supabase-guardrails:start -->\n${rules.trim()}\n<!-- supabase-guardrails:end -->${after}`);
+      }
+      expect(fs.existsSync(path.join(dir, ".github/workflows/supabase-guardrails.yml"))).toBe(true);
+      expect(cli(["init", "--ci", "--rules"], dir).stdout).toContain("Nothing changed.");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("ships permission-test CI and rejects a configured project with no SQL tests", () => {
     const dir = copyFixture("good");
     try {
@@ -170,6 +192,9 @@ describe("init", () => {
     expect(agents.startsWith("# My app")).toBe(true);
     expect(agents.match(/supabase-guardrails:start/g)).toHaveLength(1);
     expect(fs.existsSync(path.join(dir, ".cursor", "rules", "supabase-db-safety.mdc"))).toBe(true);
+    for (const name of ["AGENTS.md", "CLAUDE.md", ".cursor/rules/supabase-db-safety.mdc"]) {
+      expect(fs.readFileSync(path.join(dir, name), "utf8")).toContain("### Application-specific permission tests");
+    }
     expect(fs.existsSync(path.join(dir, ".github", "workflows", "supabase-guardrails.yml"))).toBe(true);
   });
 
