@@ -5024,7 +5024,8 @@ function formatAgentMessage(findings, ctx) {
   const next = ctx.what === "command" || ctx.what === "SQL" ? "Nothing was executed. Follow the fix below: retry only with the corrected version, or stop and tell the user if the fix says the agent should not run this." : `Nothing was written. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.`;
   const head = ctx.action === "blocked" ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${problems}. ${next}` : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
   const body = list.map((f, i) => {
-    const where = f.line > 0 ? ` (line ${f.line})` : "";
+    const line = f.line > 0 ? `line ${f.line}` : "";
+    const where = ctx.showFile ? ` (${f.file}${line ? `, ${line}` : ""})` : line ? ` (${line})` : "";
     return [
       `${i + 1}. [${SEV_LABEL[f.severity]}] ${f.ruleId}${where}: ${f.message}`,
       `   Why it matters: ${f.why}`,
@@ -5192,7 +5193,7 @@ function detectDialect(payload, hint) {
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
-  if (/^(PreToolUse|PostToolUse)$/.test(payload?.hook_event_name ?? "")) return "claude";
+  if (/^(PreToolUse|PostToolUse|PostToolUseFailure)$/.test(payload?.hook_event_name ?? "")) return "claude";
   return hint === "cursor" ? "cursor" : "claude";
 }
 function parseMaybeJson(v) {
@@ -5224,7 +5225,7 @@ function normalize(payload, dialect, root) {
   const event = payload.hook_event_name ?? "";
   const tool = payload.tool_name ?? "";
   const input = parseMaybeJson(payload.tool_input);
-  const isPost = /^(postToolUse|PostToolUse)$/.test(event);
+  const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
   if (event === "beforeShellExecution") return { kind: "shell", command: payload.command ?? "", cwd: payload.cwd || void 0 };
   if (event === "beforeMCPExecution") {
     const t2 = sqlToolName(tool);
@@ -5246,8 +5247,11 @@ function normalize(payload, dialect, root) {
     const next = applyEdits(current, edits);
     return next === void 0 ? { kind: "none" } : { kind: "write", filePath, content: next };
   }
-  if ((tool === "Bash" || tool === "Shell") && !isPost && typeof input.command === "string") {
-    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || void 0 };
+  if (tool === "Bash" || tool === "Shell") {
+    if (isPost) return { kind: "postshell" };
+    if (typeof input.command === "string") {
+      return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || void 0 };
+    }
   }
   const t = sqlToolName(tool);
   if (t && !isPost && typeof input.query === "string") return { kind: "sql", tool: t, sql: input.query, migrationName: input.name };
@@ -5283,6 +5287,74 @@ async function checkFile(abs, root, content) {
   const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, overrides, onlyFiles: /* @__PURE__ */ new Set([abs]) });
   return activeFindings(res.findings);
 }
+async function checkChangedFiles(files, root) {
+  const byDir = /* @__PURE__ */ new Map();
+  for (const f of files) byDir.set(path7.dirname(f), [...byDir.get(path7.dirname(f)) ?? [], f]);
+  const out = [];
+  for (const [dir, group] of byDir) {
+    const config = loadConfig(dir, root);
+    const wanted = group.filter((f) => !isIgnoredPath(f, config));
+    if (wanted.length === 0) continue;
+    const sql = wanted.filter((f) => f.endsWith(".sql"));
+    const sbRoot = sql.length > 0 ? findSupabaseRoot(dir, root) : void 0;
+    const sqlFiles = [.../* @__PURE__ */ new Set([...sbRoot ? migrationFiles(sbRoot) : [], ...sql])];
+    const otherFiles = wanted.filter((f) => !f.endsWith(".sql"));
+    const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, onlyFiles: new Set(wanted) });
+    out.push(...activeFindings(res.findings));
+  }
+  return out;
+}
+function stateDir() {
+  return process.env.SUPABASE_GUARDRAILS_STATE_DIR || path7.join(os.tmpdir(), "supabase-guardrails-hooks");
+}
+function watchedFiles(dirs) {
+  const out = {};
+  for (const dir of dirs) {
+    let names = [];
+    try {
+      names = fs6.readdirSync(dir);
+    } catch {
+    }
+    const files = [...names.filter((n) => isEnvFile(n)).map((n) => path7.join(dir, n)), ...migrationFiles(dir)];
+    for (const f of files) {
+      try {
+        const st = fs6.statSync(f);
+        if (st.isFile()) out[f] = [st.mtimeMs, st.size];
+      } catch {
+      }
+    }
+  }
+  return out;
+}
+function snapshotPath(toolUseId) {
+  return path7.join(stateDir(), (0, import_node_crypto2.createHash)("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
+}
+function saveShellSnapshot(payload, root, cwd, command) {
+  if (!payload.tool_use_id) return;
+  try {
+    const dirs = /* @__PURE__ */ new Set([path7.resolve(root)]);
+    for (const start of [root, payload.cwd, cwd, effectiveCwd(command.replace(/\\\n/g, " "), cwd)]) {
+      if (typeof start !== "string" || !path7.isAbsolute(start)) continue;
+      const sb = findSupabaseRoot(start, root);
+      if (sb) dirs.add(sb);
+    }
+    const snapshot = { root, dirs: [...dirs], files: watchedFiles([...dirs]) };
+    fs6.mkdirSync(stateDir(), { recursive: true });
+    fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot));
+  } catch {
+  }
+}
+function takeShellSnapshot(payload) {
+  if (!payload.tool_use_id) return void 0;
+  const file = snapshotPath(payload.tool_use_id);
+  try {
+    const snapshot = JSON.parse(fs6.readFileSync(file, "utf8"));
+    fs6.rmSync(file, { force: true });
+    return snapshot;
+  } catch {
+    return void 0;
+  }
+}
 async function evaluate(action, root, payload) {
   switch (action.kind) {
     case "write": {
@@ -5303,7 +5375,21 @@ async function evaluate(action, root, payload) {
       const cwd = action.cwd && path7.isAbsolute(action.cwd) ? action.cwd : root;
       const config = loadConfig(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
+      if (verdict.decision !== "deny") saveShellSnapshot(payload, root, cwd, action.command);
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
+    }
+    case "postshell": {
+      const before = takeShellSnapshot(payload);
+      if (!before) return void 0;
+      const after = watchedFiles(before.dirs);
+      const changed = Object.keys(after).filter((f) => {
+        const was = before.files[f];
+        return !was || was[0] !== after[f][0] || was[1] !== after[f][1];
+      });
+      if (changed.length === 0) return void 0;
+      const findings = (await checkChangedFiles(changed, before.root)).filter((f) => f.severity !== "low");
+      const files = [...new Set(findings.map((f) => f.file))];
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig(root);
@@ -5322,7 +5408,7 @@ var DEDUPE_WINDOW_MS = 12e4;
 function claimOnce(payload, phase) {
   const id = payload.tool_use_id;
   if (!id) return true;
-  const dir = process.env.SUPABASE_GUARDRAILS_STATE_DIR || path7.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const dir = stateDir();
   const lock = path7.join(dir, (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
     fs6.mkdirSync(dir, { recursive: true });
@@ -5356,9 +5442,10 @@ function render(dialect, event, outcome) {
   }
   if (outcome.phase === "post") {
     const hasHigh = outcome.findings.some((f) => f.severity === "high");
-    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write" });
+    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
-    const out = { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: msg } };
+    const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
+    const out = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
     if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
     return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
   }
@@ -5488,7 +5575,10 @@ function claudeHooksConfig(launcher) {
   return {
     hooks: {
       PreToolUse: [entry("Write|Edit|MultiEdit|Bash|mcp__.*(execute_sql|apply_migration)")],
-      PostToolUse: [entry("Write|Edit|MultiEdit")]
+      // Bash: a command can rewrite a migration or env file (sed -i, python); those are re-checked afterwards.
+      PostToolUse: [entry("Write|Edit|MultiEdit|Bash")],
+      // A command that exits non-zero fires this event instead of PostToolUse.
+      PostToolUseFailure: [entry("Bash")]
     }
   };
 }
@@ -5507,6 +5597,7 @@ function mergeCursorHooks(file, launcher) {
   if (changed) writeJson(file, current);
   return changed;
 }
+var OLD_CLAUDE_MATCHERS = { PostToolUse: ["Write|Edit|MultiEdit"] };
 function mergeClaudeHooks(file, launcher) {
   const current = readJson(file);
   const wanted = claudeHooksConfig(launcher);
@@ -5514,8 +5605,16 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const present = list.some((m) => (m.hooks ?? []).some((h) => String(h.command ?? "").includes("supabase-guardrails")));
-    if (present) continue;
+    const ours = list.filter((m) => (m.hooks ?? []).some((h) => String(h.command ?? "").includes("supabase-guardrails")));
+    if (ours.length > 0) {
+      for (const m of ours) {
+        if (OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) {
+          m.matcher = entries[0].matcher;
+          changed = true;
+        }
+      }
+      continue;
+    }
     list.push(...entries);
     changed = true;
   }

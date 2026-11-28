@@ -98,11 +98,32 @@ describe("init", () => {
     const claude = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
     expect(claude.hooks.PreToolUse).toHaveLength(1);
     expect(claude.hooks.PreToolUse[0].hooks[0].command).toContain("hook claude");
+    expect(claude.hooks.PostToolUse[0].matcher).toBe("Write|Edit|MultiEdit|Bash");
+    expect(claude.hooks.PostToolUseFailure).toHaveLength(1);
+    expect(claude.hooks.PostToolUseFailure[0].matcher).toBe("Bash");
 
     const agents = fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8");
     expect(agents.startsWith("# My app")).toBe(true);
     expect(agents.match(/supabase-guardrails:start/g)).toHaveLength(1);
     expect(fs.existsSync(path.join(dir, ".cursor", "rules", "supabase-db-safety.mdc"))).toBe(true);
     expect(fs.existsSync(path.join(dir, ".github", "workflows", "supabase-guardrails.yml"))).toBe(true);
+  });
+
+  it("upgrades the PostToolUse matcher written by an older version, but not an edited one", () => {
+    const dir = copyFixture("good");
+    const settings = path.join(dir, ".claude", "settings.json");
+    const write = (matcher: string) => {
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher, hooks: [{ type: "command", command: "npx --yes supabase-guardrails@0.1.0 hook claude" }] }] } }));
+    };
+    const matcherAfterInit = () => {
+      expect(cli(["init", "--claude"], dir).code).toBe(0);
+      return JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUse.map((m: any) => m.matcher);
+    };
+    write("Write|Edit|MultiEdit");
+    expect(matcherAfterInit()).toEqual(["Write|Edit|MultiEdit|Bash"]);
+    expect(JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUseFailure[0].matcher).toBe("Bash");
+    write("Write");
+    expect(matcherAfterInit()).toEqual(["Write"]);
   });
 });

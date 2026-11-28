@@ -7,7 +7,7 @@ import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { findSupabaseRoot, migrationFiles, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, effectiveCwd, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude";
@@ -16,6 +16,7 @@ type Action =
   | { kind: "write"; filePath: string; content: string }
   | { kind: "postwrite"; filePath: string }
   | { kind: "shell"; command: string; cwd?: string }
+  | { kind: "postshell" }
   | { kind: "sql"; tool: string; sql: string; migrationName?: string }
   | { kind: "none" };
 
@@ -25,6 +26,8 @@ interface HookOutcome {
   findings: Finding[];
   target: string;
   what: "write" | "edit" | "command" | "SQL";
+  /** Findings span several files, so the message names the file of each one. */
+  showFile?: boolean;
 }
 
 export interface HookResult {
@@ -40,7 +43,7 @@ export function detectDialect(payload: any, hint?: string): Dialect {
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
-  if (/^(PreToolUse|PostToolUse)$/.test(payload?.hook_event_name ?? "")) return "claude";
+  if (/^(PreToolUse|PostToolUse|PostToolUseFailure)$/.test(payload?.hook_event_name ?? "")) return "claude";
   return hint === "cursor" ? "cursor" : "claude";
 }
 
@@ -76,7 +79,8 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const event: string = payload.hook_event_name ?? "";
   const tool: string = payload.tool_name ?? "";
   const input = parseMaybeJson(payload.tool_input);
-  const isPost = /^(postToolUse|PostToolUse)$/.test(event);
+  // A Bash command that exits non-zero fires PostToolUseFailure instead of PostToolUse; it may still have changed files.
+  const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
 
   if (event === "beforeShellExecution") return { kind: "shell", command: payload.command ?? "", cwd: payload.cwd || undefined };
   if (event === "beforeMCPExecution") {
@@ -100,8 +104,11 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
     const next = applyEdits(current, edits);
     return next === undefined ? { kind: "none" } : { kind: "write", filePath, content: next };
   }
-  if ((tool === "Bash" || tool === "Shell") && !isPost && typeof input.command === "string") {
-    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || undefined };
+  if (tool === "Bash" || tool === "Shell") {
+    if (isPost) return { kind: "postshell" };
+    if (typeof input.command === "string") {
+      return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || undefined };
+    }
   }
   const t = sqlToolName(tool);
   if (t && !isPost && typeof input.query === "string") return { kind: "sql", tool: t, sql: input.query, migrationName: input.name };
@@ -141,6 +148,96 @@ async function checkFile(abs: string, root: string, content: string | undefined)
   return activeFindings(res.findings);
 }
 
+/** Findings in several files at once; files in one folder share a config and a migration history. */
+async function checkChangedFiles(files: string[], root: string): Promise<Finding[]> {
+  const byDir = new Map<string, string[]>();
+  for (const f of files) byDir.set(path.dirname(f), [...(byDir.get(path.dirname(f)) ?? []), f]);
+  const out: Finding[] = [];
+  for (const [dir, group] of byDir) {
+    const config = loadConfig(dir, root);
+    const wanted = group.filter((f) => !isIgnoredPath(f, config));
+    if (wanted.length === 0) continue;
+    const sql = wanted.filter((f) => f.endsWith(".sql"));
+    const sbRoot = sql.length > 0 ? findSupabaseRoot(dir, root) : undefined;
+    const sqlFiles = [...new Set([...(sbRoot ? migrationFiles(sbRoot) : []), ...sql])];
+    const otherFiles = wanted.filter((f) => !f.endsWith(".sql"));
+    const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, onlyFiles: new Set(wanted) });
+    out.push(...activeFindings(res.findings));
+  }
+  return out;
+}
+
+function stateDir(): string {
+  return process.env.SUPABASE_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "supabase-guardrails-hooks");
+}
+
+/**
+ * A shell command can rewrite a migration or an env file with any tool (sed -i, python, git checkout),
+ * and the command text does not say what the result will be. So we note mtime and size before the
+ * command and re-check the files that differ afterwards.
+ */
+interface ShellSnapshot {
+  root: string;
+  /** Folders whose `.env*` files and `supabase/migrations/*.sql` are watched. */
+  dirs: string[];
+  files: Record<string, [mtimeMs: number, size: number]>;
+}
+
+function watchedFiles(dirs: string[]): Record<string, [number, number]> {
+  const out: Record<string, [number, number]> = {};
+  for (const dir of dirs) {
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      // The folder may be gone after the command.
+    }
+    const files = [...names.filter((n) => isEnvFile(n)).map((n) => path.join(dir, n)), ...migrationFiles(dir)];
+    for (const f of files) {
+      try {
+        const st = fs.statSync(f);
+        if (st.isFile()) out[f] = [st.mtimeMs, st.size];
+      } catch {
+        // Deleted in between: nothing to check.
+      }
+    }
+  }
+  return out;
+}
+
+function snapshotPath(toolUseId: string): string {
+  return path.join(stateDir(), createHash("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
+}
+
+function saveShellSnapshot(payload: any, root: string, cwd: string, command: string): void {
+  if (!payload.tool_use_id) return;
+  try {
+    const dirs = new Set<string>([path.resolve(root)]);
+    for (const start of [root, payload.cwd, cwd, effectiveCwd(command.replace(/\\\n/g, " "), cwd)]) {
+      if (typeof start !== "string" || !path.isAbsolute(start)) continue;
+      const sb = findSupabaseRoot(start, root);
+      if (sb) dirs.add(sb);
+    }
+    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files: watchedFiles([...dirs]) };
+    fs.mkdirSync(stateDir(), { recursive: true });
+    fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot));
+  } catch {
+    // Without a snapshot the post-command check is skipped; the command itself is not affected.
+  }
+}
+
+function takeShellSnapshot(payload: any): ShellSnapshot | undefined {
+  if (!payload.tool_use_id) return undefined;
+  const file = snapshotPath(payload.tool_use_id);
+  try {
+    const snapshot = JSON.parse(fs.readFileSync(file, "utf8")) as ShellSnapshot;
+    fs.rmSync(file, { force: true });
+    return snapshot;
+  } catch {
+    return undefined;
+  }
+}
+
 async function evaluate(action: Action, root: string, payload: any): Promise<HookOutcome | undefined> {
   switch (action.kind) {
     case "write": {
@@ -161,7 +258,21 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const cwd = action.cwd && path.isAbsolute(action.cwd) ? action.cwd : root;
       const config = loadConfig(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
+      if (verdict.decision !== "deny") saveShellSnapshot(payload, root, cwd, action.command);
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
+    }
+    case "postshell": {
+      const before = takeShellSnapshot(payload);
+      if (!before) return undefined;
+      const after = watchedFiles(before.dirs);
+      const changed = Object.keys(after).filter((f) => {
+        const was = before.files[f];
+        return !was || was[0] !== after[f][0] || was[1] !== after[f][1];
+      });
+      if (changed.length === 0) return undefined;
+      const findings = (await checkChangedFiles(changed, before.root)).filter((f) => f.severity !== "low");
+      const files = [...new Set(findings.map((f) => f.file))];
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig(root);
@@ -186,7 +297,7 @@ const DEDUPE_WINDOW_MS = 120_000;
 function claimOnce(payload: any, phase: string): boolean {
   const id = payload.tool_use_id;
   if (!id) return true;
-  const dir = process.env.SUPABASE_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const dir = stateDir();
   const lock = path.join(dir, createHash("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
     fs.mkdirSync(dir, { recursive: true });
@@ -223,9 +334,10 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
 
   if (outcome.phase === "post") {
     const hasHigh = outcome.findings.some((f) => f.severity === "high");
-    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write" });
+    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
-    const out: any = { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: msg } };
+    const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
+    const out: any = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
     if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
     return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
   }

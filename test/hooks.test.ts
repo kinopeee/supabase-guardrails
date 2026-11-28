@@ -1,3 +1,4 @@
+import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -309,6 +310,139 @@ describe("Claude Code hooks", () => {
     const out = JSON.parse((await runHook(claude("PostToolUse", "Write", { file_path: file, content: "" }))).stdout);
     expect(out.hookSpecificOutput.additionalContext).toContain("rls_policy_missing_owner_check");
     expect(out.decision).toBeUndefined();
+  });
+});
+
+describe("Claude Code hooks: files changed by a Bash command", () => {
+  /** Runs PreToolUse(Bash), lets `change` stand in for the command, then returns the PostToolUse(Bash) output. */
+  async function bashThenPost(command: string, change: () => void): Promise<any> {
+    const id = `toolu_bash_${++toolUseCounter}`;
+    const payload = (event: string) =>
+      JSON.stringify({ session_id: "s1", cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command }, tool_use_id: id });
+    expect((await runHook(payload("PreToolUse"))).stdout).toBe("");
+    change();
+    const r = await runHook(payload("PostToolUse"));
+    return r.stdout ? JSON.parse(r.stdout) : undefined;
+  }
+  const migration = (name: string) => path.join(project, "supabase", "migrations", name);
+
+  it("blocks after sed -i turns RLS off in a migration", async () => {
+    const command = "sed -i.bak 's/enable row level security/disable row level security/' supabase/migrations/20240101000000_init.sql";
+    const out = await bashThenPost(command, () => execSync(command, { cwd: project }));
+    expect(fs.readFileSync(migration("20240101000000_init.sql"), "utf8")).toContain("disable row level security");
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("rls_disabled_in_public");
+    expect(out.reason).toContain("supabase/migrations/20240101000000_init.sql");
+    expect(out.reason).toContain("alter table public.todos enable row level security;");
+    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUse", additionalContext: out.reason });
+  });
+
+  it("blocks when a script creates a migration without RLS", async () => {
+    const out = await bashThenPost("python3 gen_migration.py", () => fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("20240102000000_messages.sql");
+  });
+
+  it("blocks when a command puts the service_role key in a public variable in .env", async () => {
+    const env = fs.readFileSync(path.join(FIXTURES, "bad", ".env.local"), "utf8");
+    const serviceLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY"))!.replace(/ #.*/, "");
+    fs.writeFileSync(path.join(project, ".env.local"), "NEXT_PUBLIC_SUPABASE_URL=https://abc.supabase.co\n");
+    const out = await bashThenPost("python3 set_env.py", () => fs.appendFileSync(path.join(project, ".env.local"), `${serviceLine}\n`));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("service_role_key_exposed");
+    expect(out.reason).toContain(".env.local");
+  });
+
+  it("adds medium findings as context without blocking", async () => {
+    const out = await bashThenPost("node backfill.js", () =>
+      fs.writeFileSync(migration("20240102000000_backfill.sql"), "update public.todos set task = trim(task);\n"),
+    );
+    expect(out.decision).toBeUndefined();
+    expect(out.hookSpecificOutput.additionalContext).toContain("update_without_where");
+  });
+
+  it("only re-checks files the command changed", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    expect(await bashThenPost("npm test", () => undefined)).toBeUndefined();
+    const out = await bashThenPost("echo >> x", () => fs.appendFileSync(migration("20240101000000_init.sql"), "-- note\n"));
+    expect(out).toBeUndefined();
+  });
+
+  it("says nothing when the changed file is safe", async () => {
+    expect(await bashThenPost("python3 gen.py", () => fs.writeFileSync(migration("20240102000000_messages.sql"), FIXED))).toBeUndefined();
+  });
+
+  it("finds migrations in a subfolder the command cd'd into", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(app, "supabase"));
+    const out = await bashThenPost("cd apps/web && python3 gen.py", () =>
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE),
+    );
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/web/supabase/migrations/20240102000000_messages.sql");
+  });
+
+  it("re-checks after a command that exits non-zero (PostToolUseFailure)", async () => {
+    const id = "toolu_bash_failed";
+    const command = "sed -i.bak 's/enable row level security/disable row level security/' supabase/migrations/20240101000000_init.sql && false";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command }, tool_use_id: id, error: "Exit code 1" });
+    expect((await runHook(payload("PreToolUse"))).stdout).toBe("");
+    expect(() => execSync(command, { cwd: project, stdio: "ignore" })).toThrow();
+    const out = JSON.parse((await runHook(payload("PostToolUseFailure"))).stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("rls_disabled_in_public");
+    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUseFailure", additionalContext: out.reason });
+  });
+
+  it("says nothing after a failed command that changed no watched file", async () => {
+    const id = "toolu_bash_failed_clean";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id: id });
+    await runHook(payload("PreToolUse"));
+    expect((await runHook(payload("PostToolUseFailure"))).stdout).toBe("");
+  });
+
+  it("still re-checks when PreToolUse answered ask and the user let the command run", async () => {
+    const id = "toolu_bash_ask";
+    const command = "rm supabase/migrations/20240101000000_init.sql && python3 gen.py";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command }, tool_use_id: id });
+    const pre = JSON.parse((await runHook(payload("PreToolUse"))).stdout);
+    expect(pre.hookSpecificOutput.permissionDecision).toBe("ask");
+    fs.rmSync(migration("20240101000000_init.sql"));
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    const out = JSON.parse((await runHook(payload("PostToolUse"))).stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("20240102000000_messages.sql");
+  });
+
+  it("keeps no snapshot for a command that PreToolUse denied", async () => {
+    const id = "toolu_bash_denied";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "supabase db reset --linked" }, tool_use_id: id });
+    expect(JSON.parse((await runHook(payload("PreToolUse"))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    expect((await runHook(payload("PostToolUse"))).stdout).toBe("");
+  });
+
+  it("does nothing without a snapshot from PreToolUse", async () => {
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    const r = await runHook(claude("PostToolUse", "Bash", { command: "python3 gen.py" }));
+    expect(r.stdout).toBe("");
+  });
+
+  it("uses each snapshot once and removes it", async () => {
+    const id = "toolu_bash_once";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "python3 gen.py" }, tool_use_id: id });
+    await runHook(payload("PreToolUse"));
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    expect(JSON.parse((await runHook(payload("PostToolUse"))).stdout).decision).toBe("block");
+    expect((await runHook(payload("PostToolUse"))).stdout).toBe("");
+    const left = fs.readdirSync(path.join(project, ".state")).map((f) => fs.readFileSync(path.join(project, ".state", f), "utf8"));
+    expect(left.every((text) => text === "")).toBe(true);
   });
 });
 
