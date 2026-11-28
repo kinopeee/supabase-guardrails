@@ -177,14 +177,20 @@ export function effectiveCwd(command: string, cwd: string): string {
   return dirs[dirs.length - 1];
 }
 
-/** The first thing in a command that we check: a database client, the Supabase CLI, or a path into the migrations. */
-const OPERATION = /\b(?:psql|pgcli|supabase)\b|\bdb\s+query\b/;
+/**
+ * A database client or the Supabase CLI where a command starts: at the beginning, or after `&&`,
+ * `;`, `|`, a newline or an opening bracket, with optional `VAR=value` and `npx`-style prefixes.
+ * The same word as an argument is not an operation: `cd supabase` and `ls supabase` only name a folder.
+ */
+const OPERATION = /(?:^|&&|;|\||\n|\(|\{)\s*(?:\w+=\S*\s+)*(?:(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*|(?:pnpm|yarn)\s+(?:dlx\s+|exec\s+)?|sudo\s+)?(?:psql|pgcli|supabase)(?![\w./-])/;
 
 /**
  * The directory in effect where the command starts doing something we check. For the usual
  * `cd dir && psql ...` that is `dir`. For `psql ... && cd dir` it is the starting directory: the
  * later move must not decide which project, or which config file, the SQL is checked against.
  * Text inside quotes is skipped when looking for the operation (`echo "run psql" && cd dir && psql`).
+ * When no operation is found this way (`docker exec db psql`, `rm supabase/migrations/x.sql`), the
+ * last directory is used, as for any other command.
  */
 export function operationCwd(command: string, cwd: string): string {
   const unquoted = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => " ".repeat(q.length));

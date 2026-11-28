@@ -5242,7 +5242,7 @@ function effectiveCwd(command, cwd) {
   const dirs = visitedDirs(command, cwd);
   return dirs[dirs.length - 1];
 }
-var OPERATION = /\b(?:psql|pgcli|supabase)\b|\bdb\s+query\b/;
+var OPERATION = /(?:^|&&|;|\||\n|\(|\{)\s*(?:\w+=\S*\s+)*(?:(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*|(?:pnpm|yarn)\s+(?:dlx\s+|exec\s+)?|sudo\s+)?(?:psql|pgcli|supabase)(?![\w./-])/;
 function operationCwd(command, cwd) {
   const unquoted = command.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, (q) => " ".repeat(q.length));
   const at = unquoted.search(OPERATION);

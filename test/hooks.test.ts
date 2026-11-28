@@ -356,6 +356,15 @@ describe("Claude Code hooks", () => {
     expect(JSON.parse((await runHook(bash(`psql "$DATABASE_URL" -c "${sql}" && cd apps/api`))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
   });
 
+  it("reads a SQL file after two moves, the first into a folder called supabase", async () => {
+    const seeds = path.join(project, "supabase", "seeds");
+    fs.mkdirSync(seeds, { recursive: true });
+    fs.writeFileSync(path.join(seeds, "wipe.sql"), "delete from public.todos;\n");
+    const out = JSON.parse((await runHook(claude("PreToolUse", "Bash", { command: 'cd supabase && cd seeds && psql "$DATABASE_URL" -f wipe.sql' }))).stdout);
+    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain("delete_without_where");
+  });
+
   it("finds the directory in effect where the checked part of a command starts", () => {
     expect(operationCwd("cd apps/api && psql -f x.sql", "/repo")).toBe("/repo/apps/api");
     expect(operationCwd("psql -f x.sql && cd apps/api", "/repo")).toBe("/repo");
@@ -363,6 +372,13 @@ describe("Claude Code hooks", () => {
     // The folder name is not the operation, and neither is text inside quotes.
     expect(operationCwd("cd supabase && psql -f seed.sql", "/repo")).toBe("/repo/supabase");
     expect(operationCwd('echo "running psql" && cd apps/api && psql -f x.sql', "/repo")).toBe("/repo/apps/api");
+    // A folder called supabase is not the operation, as a cd target or as any other argument.
+    expect(operationCwd("cd supabase && cd seeds && psql -f seed.sql", "/repo")).toBe("/repo/supabase/seeds");
+    expect(operationCwd("ls supabase && cd apps/api && psql -f x.sql", "/repo")).toBe("/repo/apps/api");
+    expect(operationCwd("cd apps/web && npx --yes supabase db push && cd ..", "/repo")).toBe("/repo/apps/web");
+    expect(operationCwd('cd apps/web && PGPASSWORD=x psql -f x.sql && cd ..', "/repo")).toBe("/repo/apps/web");
+    // An operation we do not recognize at the start of a command: the last directory.
+    expect(operationCwd("cd apps/web && rm supabase/migrations/20240101000000_init.sql", "/repo")).toBe("/repo/apps/web");
     // Nothing we check: the last directory, as before.
     expect(operationCwd("cd apps/api && npm test", "/repo")).toBe("/repo/apps/api");
   });
