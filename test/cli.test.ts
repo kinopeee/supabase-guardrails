@@ -9,7 +9,7 @@ const CLI = path.join(__dirname, "..", "dist", "cli.cjs");
 
 function cli(args: string[], cwd: string, input?: string, env: Record<string, string> = {}) {
   const started = performance.now();
-  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, input, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", ...env } });
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd, input, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", GITHUB_WORKSPACE: "", ...env } });
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, ms: performance.now() - started };
 }
 
@@ -29,6 +29,11 @@ describe("CLI (bundled dist/cli.cjs)", () => {
     const r = cli(["check", "--format", "github"], path.join(FIXTURES, "bad"));
     expect(r.stdout).toMatch(/^::error file=supabase\/migrations\/20240101000000_todos_without_rls\.sql,line=3,title=HIGH rls_disabled_in_public::/m);
     expect(r.stdout).toMatch(/^::warning file=.*update_without_where/m);
+  });
+
+  it("makes annotation paths relative to GITHUB_WORKSPACE, so they attach to files in the PR", () => {
+    const r = cli(["check", "--format", "github"], path.join(FIXTURES, "bad"), undefined, { GITHUB_WORKSPACE: path.join(FIXTURES, "..", "..") });
+    expect(r.stdout).toMatch(/^::error file=test\/fixtures\/bad\/supabase\/migrations\/20240101000000_todos_without_rls\.sql,line=3,/m);
   });
 
   it("writes a job summary when GITHUB_STEP_SUMMARY is set", () => {
