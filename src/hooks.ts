@@ -174,9 +174,19 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
     }
     case "patchwrite": {
       const targets = action.files.map((file) => toPosix(path.relative(root, path.resolve(root, file.filePath))));
-      const firstAbs = path.resolve(root, action.files[0].filePath);
-      const config = loadConfig(path.dirname(firstAbs), root);
-      const findings = (await checkPatchFiles(action.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
+      const groups = new Map<string, { config: Config; files: PatchedFile[] }>();
+      for (const file of action.files) {
+        const abs = path.resolve(root, file.filePath);
+        const config = loadConfig(path.dirname(abs), root);
+        const key = JSON.stringify(config);
+        const group = groups.get(key) ?? { config, files: [] };
+        group.files.push(file);
+        groups.set(key, group);
+      }
+      const findings: Finding[] = [];
+      for (const group of groups.values()) {
+        findings.push(...(await checkPatchFiles(group.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[group.config.failOn] || f.ignoreProblem));
+      }
       return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target: targets.join(", "), what: "edit" };
     }
     case "patchpost": {

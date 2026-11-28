@@ -5425,9 +5425,19 @@ async function evaluate(action, root, payload) {
     }
     case "patchwrite": {
       const targets = action.files.map((file) => toPosix(path8.relative(root, path8.resolve(root, file.filePath))));
-      const firstAbs = path8.resolve(root, action.files[0].filePath);
-      const config = loadConfig(path8.dirname(firstAbs), root);
-      const findings = (await checkPatchFiles(action.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
+      const groups = /* @__PURE__ */ new Map();
+      for (const file of action.files) {
+        const abs = path8.resolve(root, file.filePath);
+        const config = loadConfig(path8.dirname(abs), root);
+        const key2 = JSON.stringify(config);
+        const group = groups.get(key2) ?? { config, files: [] };
+        group.files.push(file);
+        groups.set(key2, group);
+      }
+      const findings = [];
+      for (const group of groups.values()) {
+        findings.push(...(await checkPatchFiles(group.files, root)).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[group.config.failOn] || f.ignoreProblem));
+      }
       return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target: targets.join(", "), what: "edit" };
     }
     case "patchpost": {
