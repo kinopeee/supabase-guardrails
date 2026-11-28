@@ -5143,7 +5143,7 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-var CD_FLAGS = String.raw`(?:-[LPe@]+\s+)*(?:--\s+)?`;
+var CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
 var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 function cdTarget(raw) {
@@ -5485,7 +5485,8 @@ async function evaluate(action, root, payload) {
         gone.set(key2, [...gone.get(key2) ?? [], rank(sev)]);
       }
       const fresh = [];
-      for (const f of now) {
+      const bySeverity = [...now].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+      for (const f of bySeverity) {
         if (knownPrints.has(f.fingerprint)) {
           if (SEVERITY_RANK[f.severity] > rank(knownPrints.get(f.fingerprint))) fresh.push(f);
           continue;

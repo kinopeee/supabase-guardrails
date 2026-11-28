@@ -85,8 +85,11 @@ export async function analyzeSqlText(
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
 
-/** `cd -P dir` and `cd -- dir`: flags and the end-of-options marker come before the target. */
-const CD_FLAGS = String.raw`(?:-[LPe@]+\s+)*(?:--\s+)?`;
+/**
+ * `cd -P dir` and `cd -- dir`: flags and the end-of-options marker come before the target.
+ * Only spaces and tabs may follow them: a newline ends the command (`cd -P` alone goes home).
+ */
+const CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
 const CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
 /** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
 const CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");

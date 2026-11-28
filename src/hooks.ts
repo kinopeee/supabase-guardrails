@@ -347,7 +347,9 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
         gone.set(key, [...(gone.get(key) ?? []), rank(sev)]);
       }
       const fresh: Finding[] = [];
-      for (const f of now) {
+      // Most severe first: then a less severe finding cannot take the old match a more severe one needs.
+      const bySeverity = [...now].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+      for (const f of bySeverity) {
         if (knownPrints.has(f.fingerprint)) {
           if (SEVERITY_RANK[f.severity] > rank(knownPrints.get(f.fingerprint))) fresh.push(f);
           continue;

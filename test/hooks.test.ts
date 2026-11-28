@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runHook } from "../src/hooks";
-import { possibleDirs } from "../src/shell";
+import { effectiveCwd, possibleDirs } from "../src/shell";
 import { FIXTURES } from "./helpers";
 
 const INIT_SQL = `create table public.todos (
@@ -535,6 +535,10 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(possibleDirs("cd -- /workspace/app && python3 gen.py", "/repo")).toContain("/workspace/app");
     expect(possibleDirs("cd -P apps/web && python3 gen.py", "/repo")).toContain("/repo/apps/web");
     expect(possibleDirs("cd -- /workspace/app", "/repo")).not.toContain("/repo/--");
+    // `cd -P` alone goes home; the cd on the next line is a separate command.
+    expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).toContain("/workspace/sibling");
+    // The same parsing decides which project `supabase db push` is checked against.
+    expect(effectiveCwd("cd -- apps/web && supabase db push", "/repo")).toBe("/repo/apps/web");
   });
 
   it("always watches a directory named in the command, however many subshells came before it", () => {
