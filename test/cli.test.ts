@@ -97,6 +97,7 @@ describe("init", () => {
       const rules = fs.readFileSync(path.join(__dirname, "../templates/agent-rules.md"), "utf8");
       expect(rules).toContain("### Application-specific permission tests");
       expect(rules).toContain("supabase test db");
+      expect(rules).toContain("assert affected row counts and stored values");
       for (const name of ["AGENTS.md", "CLAUDE.md"]) {
         expect(fs.readFileSync(path.join(dir, name), "utf8")).toBe(`${before}<!-- supabase-guardrails:start -->\n${rules.trim()}\n<!-- supabase-guardrails:end -->${after}`);
       }

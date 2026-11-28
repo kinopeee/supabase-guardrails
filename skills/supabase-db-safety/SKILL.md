@@ -90,6 +90,9 @@ tests unchanged or treat the demo's passing results as evidence for this app.
    owner/member operations and denied access by another user or tenant, forged
    ownership on INSERT/UPDATE, and anonymous access. Shared data needs a member
    and non-member; intentionally public reads must still succeed.
+   For UPDATE/DELETE, assert affected row counts and stored values. RLS may
+   silently affect zero rows: absence of an error does not prove an allowed write
+   succeeded. For denied writes, verify the target data is unchanged.
 3. Set up fixtures with privileged access if needed, then switch to
    `authenticated` or `anon` with appropriate JWT claims for assertions. Do not
    run assertions as postgres, a table owner or `service_role`. Use a transaction
