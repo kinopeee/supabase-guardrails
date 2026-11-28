@@ -85,15 +85,67 @@ export async function analyzeSqlText(
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
 
+/**
+ * `cd -P dir` and `cd -- dir`: flags and the end-of-options marker come before the target.
+ * Only spaces and tabs may follow them: a newline ends the command (`cd -P` alone goes home).
+ */
+const CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
+const CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
+/** Also: cd on its own line, in a subshell or group, pushd, and `git -C dir`. */
+const CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
+
+function cdTarget(raw: string): string | undefined {
+  const target = raw.replace(/^["']|["']$/g, "");
+  return target === "-" || target.startsWith("~") || target.includes("$") ? undefined : target;
+}
+
+/** Every directory a command works in, in order: the starting one, then each `cd` target. */
+export function visitedDirs(command: string, cwd: string): string[] {
+  const dirs = [cwd];
+  let dir = cwd;
+  for (const m of command.matchAll(CD_STRICT)) {
+    const target = cdTarget(m[1]);
+    if (target === undefined) continue;
+    dir = path.resolve(dir, target);
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
+/**
+ * Directories a command may work in, for deciding what to watch. It also follows forms whose effect
+ * is temporary (subshells, pushd/popd, `git -C`). We do not parse the shell, so we cannot tell when
+ * such a move ends: each target is resolved from every directory seen so far, and all results are
+ * returned. Watching a folder too many is harmless.
+ */
+export function possibleDirs(command: string, cwd: string, max = 64): string[] {
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t): t is string => t !== undefined);
+  // First the two likely readings of every target: from the start, and as a plain chain of moves.
+  // They are few, so no target named in the command is ever left out.
+  const dirs = new Set([cwd]);
+  let chain = cwd;
+  for (const target of targets) {
+    dirs.add(path.resolve(cwd, target));
+    chain = path.resolve(chain, target);
+    dirs.add(chain);
+  }
+  // Then the other combinations, for moves that ended with a subshell, up to a limit.
+  const seen = new Set([cwd]);
+  for (const target of targets) {
+    for (const from of [...seen]) {
+      if (dirs.size >= max && seen.size >= max) break;
+      const next = path.resolve(from, target);
+      seen.add(next);
+      if (dirs.size < max) dirs.add(next);
+    }
+  }
+  return [...dirs];
+}
+
 /** Agents prefix most commands with `cd <dir> &&`; paths in the rest of the command are relative to that. */
 export function effectiveCwd(command: string, cwd: string): string {
-  let dir = cwd;
-  for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
-    const target = m[1].replace(/^["']|["']$/g, "");
-    if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
-    dir = path.resolve(dir, target);
-  }
-  return dir;
+  const dirs = visitedDirs(command, cwd);
+  return dirs[dirs.length - 1];
 }
 
 export async function analyzeCommand(command: string, hookCwd: string, config: Config): Promise<Verdict> {

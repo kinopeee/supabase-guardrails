@@ -130,7 +130,7 @@ export function formatMarkdownSummary(findings: Finding[], failOn: Severity): st
 /** Message for the AI agent when a hook blocks or warns. Written so the agent can fix and retry. */
 export function formatAgentMessage(
   findings: Finding[],
-  ctx: { action: "blocked" | "warning"; target: string; what: string },
+  ctx: { action: "blocked" | "warning"; target: string; what: string; showFile?: boolean },
 ): string {
   const list = findings
     .slice()
@@ -146,7 +146,8 @@ export function formatAgentMessage(
       ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${problems}. ${next}`
       : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
   const body = list.map((f, i) => {
-    const where = f.line > 0 ? ` (line ${f.line})` : "";
+    const line = f.line > 0 ? `line ${f.line}` : "";
+    const where = ctx.showFile ? ` (${f.file}${line ? `, ${line}` : ""})` : line ? ` (${line})` : "";
     return [
       `${i + 1}. [${SEV_LABEL[f.severity]}] ${f.ruleId}${where}: ${f.message}`,
       `   Why it matters: ${f.why}`,

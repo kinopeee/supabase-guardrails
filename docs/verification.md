@@ -111,13 +111,13 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 117 tests, on Node 18, 20 and 22 in CI:
+`npm test` runs 159 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
   - Every rule has a fixture, except `rls_enabled_no_policy` and `env_file_not_gitignored`, which are covered by unit tests.
 - **Rule docs.** Every bad example in [rules.md](rules.md) is reported and every good example is not.
-- **Hooks.** These use real Cursor payloads ([`test/fixtures/hook-payloads/`](../test/fixtures/hook-payloads)) and Claude Code payloads in the documented format. They cover write, edit, multi-edit, shell, MCP and post-write, plus deduplication and fail-open.
+- **Hooks.** These use real Cursor payloads ([`test/fixtures/hook-payloads/`](../test/fixtures/hook-payloads)) and Claude Code payloads in the documented format. They cover write, edit, multi-edit, shell, MCP, post-write and files changed by a shell command (one test runs a real `sed -i`), plus deduplication and fail-open.
 - **CLI.** Exit codes, GitHub annotations and job summary, baseline (which survives line shifts), and `init` (idempotent, merges into existing files).
 - **Plugin packaging.** Both manifests point at existing files. The plugin hooks are identical to the ones `init` writes, and the bundled hook commands really deny.
 - **Real-world schemas** (see above).
@@ -130,6 +130,7 @@ The GitHub Action is smoke-tested in CI: it passes on the good fixture and is ex
 
 - `PreToolUse` deny with `permissionDecisionReason`;
 - no output on allow;
-- `PostToolUse` `additionalContext`.
+- `PostToolUse` `additionalContext`;
+- `PostToolUse` and `PostToolUseFailure` `decision: "block"` after a `Bash` command changed a migration or env file.
 
 Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`. In the cloud agent session above, only the Cursor-format hooks ran: all 124 logged calls were Cursor payloads. If something differs in Claude Code, please open an issue with the payload, which `hook claude --log file` records.
