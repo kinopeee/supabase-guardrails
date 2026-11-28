@@ -56,7 +56,7 @@ export function claudeHooksConfig(launcher: string): any {
 }
 
 export function devinNodeLauncher(script: string): string {
-  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node /home/ubuntu/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
+  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node "$HOME/.nvm/versions/node"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
   return `${nodeBin}; [ -n "$NODE_BIN" ] && "$NODE_BIN" ${script}`;
 }
 
