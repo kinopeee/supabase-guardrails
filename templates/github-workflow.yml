@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       # Fails on high-severity findings and annotates the PR diff.
       # Same thing without the action: npx --yes supabase-guardrails@0 check --format github
-      - uses: kinopee/supabase-guardrails@v0
+      - uses: kinopeee/supabase-guardrails@v0
 
   advisors:
     # Recommended: Supabase's own Security Advisor (splinter) on a throwaway local database

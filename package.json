@@ -4,6 +4,12 @@
   "description": "Database-safety guardrails for Supabase/Postgres apps built with AI coding agents: write-time agent hooks, a DB-less migration checker, and a CI action.",
   "license": "MIT",
   "author": "Kinopee",
+  "homepage": "https://github.com/kinopeee/supabase-guardrails#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kinopeee/supabase-guardrails.git"
+  },
+  "bugs": "https://github.com/kinopeee/supabase-guardrails/issues",
   "keywords": [
     "supabase",
     "postgres",

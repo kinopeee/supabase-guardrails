@@ -106,7 +106,7 @@ The plugin bundles the hooks, the agent rule, a skill (`supabase-db-safety`) and
 ### Claude Code plugin
 
 ```text
-/plugin marketplace add kinopee/supabase-guardrails
+/plugin marketplace add kinopeee/supabase-guardrails
 /plugin install supabase-guardrails@supabase-guardrails
 ```
 
@@ -136,7 +136,7 @@ Exit code 1 means findings at or above `--fail-on` (default `high`) remain.
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: kinopee/supabase-guardrails@v0      # fails on high findings, annotates the PR
+- uses: kinopeee/supabase-guardrails@v0      # fails on high findings, annotates the PR
 ```
 
 Without the action: `npx --yes supabase-guardrails@0 check --format github`. The generated workflow also runs Supabase's own `supabase db advisors --type security --fail-on error` on a throwaway local database. That job is recommended, because it sees what a static check cannot.

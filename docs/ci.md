@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kinopee/supabase-guardrails@v0
+      - uses: kinopeee/supabase-guardrails@v0
         with:
           path: .            # directory to check (default: repository root)
           fail-on: high      # high | medium | low

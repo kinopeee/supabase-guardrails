@@ -27,7 +27,7 @@ Usage:
                                           Run as an agent hook (reads the hook JSON on stdin)
 
 Inline ignore (needs a reason):  -- guardrails-ignore drop_table: replaced by orders_v2, data migrated
-Docs: https://github.com/kinopee/supabase-guardrails#readme`;
+Docs: https://github.com/kinopeee/supabase-guardrails#readme`;
 
 interface Args {
   _: string[];

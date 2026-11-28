@@ -5,8 +5,8 @@
   "author": {
     "name": "Kinopee"
   },
-  "homepage": "https://github.com/kinopee/supabase-guardrails",
-  "repository": "https://github.com/kinopee/supabase-guardrails",
+  "homepage": "https://github.com/kinopeee/supabase-guardrails",
+  "repository": "https://github.com/kinopeee/supabase-guardrails",
   "license": "MIT",
   "keywords": ["supabase", "postgres", "rls", "security", "migrations", "database", "hooks"],
   "commands": "./commands/",
