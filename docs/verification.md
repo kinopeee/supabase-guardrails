@@ -148,7 +148,25 @@ The original implementation did not block those payloads because it recognized o
 
 A separate live probe with another hook action in the same cloud session confirmed that Devin enforces a hook denial. The probe used the Claude-compatible `permissionDecision: "deny"` form; the shipped Devin dialect uses Devin's documented top-level `decision: "block"` form. This did not verify the raw-string `apply_patch` path.
 
-The first live `apply_patch` attempt was not blocked because the hook expected `tool_input` to be an object. The normalizer now accepts the captured raw-string envelope, and a regression test verifies that an unsafe patch is blocked and a fixed retry is allowed. The final live retest is pending.
+The first live `apply_patch` attempt was not blocked because the hook expected `tool_input` to be an object. The normalizer now accepts the captured raw-string envelope, and a regression test verifies that an unsafe patch is blocked and a fixed retry is allowed.
+
+### Final live cloud test: passed
+
+On 2026-11-28, the personal plugin built from commit `9f492c39614ce7d8cf8650be9ba8ee2a10792acd` was activated in [this Devin cloud session](https://app.devin.ai/sessions/9b5d506dfb664eb19466896a3fec4bb0). Its bundled CLI SHA-256 was `ba31366c03f4f6df934a510110e4fa17f9eaacc7dc01a29ef685c92d9647b1b1`, matching the repository bundle. The installed `hooks.json` also matched the repository, with no diagnostic logger.
+
+These were actual agent tool calls, not CLI replay. Tests used a temporary project outside the repository, with no Supabase project or database connection.
+
+| Time (UTC) | Actual tool action | Result | Pre-hook duration |
+| --- | --- | --- | --- |
+| 08:21:50 | Raw-string `apply_patch`: create `public.todos` without RLS | **Rejected** with `rls_disabled_in_public`; a separate filesystem check confirmed no file existed | 140 ms |
+| 08:22:00 | Retry with the supplied RLS SQL and owner-only select/insert/update/delete policies | **Allowed**; the file existed with RLS and all four policies | 139 ms |
+| 08:22:20 | `apply_patch`: replace `enable row level security` with `disable row level security` | **Rejected**; the file still contained the original RLS enable statement | 205 ms |
+| 08:22:23 | `exec`: WHERE-less `DELETE` via `psql` | **Rejected** with `delete_without_where` before execution | 134 ms |
+| 08:22:27 | Retry with `where id = 42` | **Allowed**; only a local `psql` shell stub ran | 127 ms |
+
+The rejection message included the corrective SQL, which the agent used in the successful retry. Devin's hook event for the unsafe creation recorded `decision: "block"`, `vetoed: true`, and exit code 0 (event `event-01a2213f0e607e818b5d03d367c171a2`). The accepted retry recorded empty stdout and `vetoed: false` (event `event-01a2213f350f7a33a9bf293bb3e0158d`); its post-hook also passed in 133 ms. This proves that the shipped Devin output format prevents the raw patch write, not just that the CLI emits the expected JSON.
+
+Both shell tests defined `psql` as a local function that only printed its arguments and used a fake connection string. The temporary migration was removed after testing. Supabase MCP remained disconnected, so live MCP enforcement was not tested. This run does not claim to cover every tool or shell-write path; shell post-command rechecks remain Claude-only.
 
 The `.devin-plugin` packaging was also installed as a personal plugin and tested in a fresh cloud session. The hook did fire, but the first version exited with `node: command not found`: Devin hook shells use a minimal `PATH` (`/usr/local/bin`, `/usr/bin` and similar), while Node.js was installed under `/opt/hostedtoolcache/node/...` and `~/.nvm/versions/node/...`. The hook environment did set both `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` to the uploaded plugin cache. The final launcher probes those Node.js locations; the exact plugin command was replayed with that restricted `PATH` and blocked the captured RLS-less migration payload.
 
