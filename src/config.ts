@@ -25,22 +25,61 @@ export function defaultConfig(dir: string): Config {
   return { ignorePaths: [], rules: {}, failOn: "high", baseline: DEFAULT_BASELINE_FILE, dir };
 }
 
-/** Finds the nearest config file walking up from `start`, stopping at `stopAt` (inclusive). */
-export function loadConfig(start: string, stopAt?: string): Config {
+const SEVERITIES = ["high", "medium", "low"];
+
+/**
+ * Reads one config file. Without `onProblem` a broken file throws, which is right for `check`: the
+ * user is there to fix it. Hooks pass `onProblem` instead: a broken file must not switch the checks
+ * off, so the bad parts are dropped, the defaults are used for them, and the problem is reported.
+ */
+function readConfig(file: string, dir: string, onProblem?: (problem: string) => void): Config {
+  let raw: any;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    const why = (err as Error)?.message ?? String(err);
+    if (!onProblem) throw new Error(`${file} could not be read: ${why}`);
+    onProblem(`${file} could not be read (${why}). The default settings are used.`);
+    return defaultConfig(dir);
+  }
+  if (onProblem) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      onProblem(`${file} must contain a JSON object. The default settings are used.`);
+      return defaultConfig(dir);
+    }
+    const drop = (key: string, expected: string): void => {
+      onProblem(`${file}: "${key}" must be ${expected}. The default is used for it.`);
+      raw = { ...raw };
+      delete raw[key];
+    };
+    if (raw.failOn !== undefined && !SEVERITIES.includes(raw.failOn)) drop("failOn", `"high", "medium" or "low"`);
+    if (raw.ignorePaths !== undefined && !(Array.isArray(raw.ignorePaths) && raw.ignorePaths.every((g: unknown) => typeof g === "string"))) {
+      drop("ignorePaths", "a list of strings");
+    }
+    if (raw.rules !== undefined && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+    if (raw.exposedSchemas !== undefined && !(Array.isArray(raw.exposedSchemas) && raw.exposedSchemas.every((s: unknown) => typeof s === "string"))) {
+      drop("exposedSchemas", "a list of strings");
+    }
+  }
+  return {
+    ...defaultConfig(dir),
+    ...raw,
+    ignorePaths: raw.ignorePaths ?? [],
+    rules: raw.rules ?? {},
+    dir,
+  };
+}
+
+/**
+ * Finds the nearest config file walking up from `start`, stopping at `stopAt` (inclusive).
+ * See `readConfig` for what `onProblem` changes.
+ */
+export function loadConfig(start: string, stopAt?: string, onProblem?: (problem: string) => void): Config {
   let dir = path.resolve(start);
   const stop = stopAt ? path.resolve(stopAt) : path.parse(dir).root;
   for (;;) {
     const file = path.join(dir, CONFIG_FILE);
-    if (fs.existsSync(file)) {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-      return {
-        ...defaultConfig(dir),
-        ...raw,
-        ignorePaths: raw.ignorePaths ?? [],
-        rules: raw.rules ?? {},
-        dir,
-      };
-    }
+    if (fs.existsSync(file)) return readConfig(file, dir, onProblem);
     if (dir === stop || path.dirname(dir) === dir) break;
     dir = path.dirname(dir);
   }

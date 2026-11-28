@@ -3120,21 +3120,50 @@ var DEFAULT_BASELINE_FILE = ".supabase-guardrails-baseline.json";
 function defaultConfig(dir) {
   return { ignorePaths: [], rules: {}, failOn: "high", baseline: DEFAULT_BASELINE_FILE, dir };
 }
-function loadConfig(start, stopAt) {
+var SEVERITIES = ["high", "medium", "low"];
+function readConfig(file, dir, onProblem) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    const why = err?.message ?? String(err);
+    if (!onProblem) throw new Error(`${file} could not be read: ${why}`);
+    onProblem(`${file} could not be read (${why}). The default settings are used.`);
+    return defaultConfig(dir);
+  }
+  if (onProblem) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      onProblem(`${file} must contain a JSON object. The default settings are used.`);
+      return defaultConfig(dir);
+    }
+    const drop = (key2, expected) => {
+      onProblem(`${file}: "${key2}" must be ${expected}. The default is used for it.`);
+      raw = { ...raw };
+      delete raw[key2];
+    };
+    if (raw.failOn !== void 0 && !SEVERITIES.includes(raw.failOn)) drop("failOn", `"high", "medium" or "low"`);
+    if (raw.ignorePaths !== void 0 && !(Array.isArray(raw.ignorePaths) && raw.ignorePaths.every((g) => typeof g === "string"))) {
+      drop("ignorePaths", "a list of strings");
+    }
+    if (raw.rules !== void 0 && (raw.rules === null || typeof raw.rules !== "object" || Array.isArray(raw.rules))) drop("rules", "an object");
+    if (raw.exposedSchemas !== void 0 && !(Array.isArray(raw.exposedSchemas) && raw.exposedSchemas.every((s) => typeof s === "string"))) {
+      drop("exposedSchemas", "a list of strings");
+    }
+  }
+  return {
+    ...defaultConfig(dir),
+    ...raw,
+    ignorePaths: raw.ignorePaths ?? [],
+    rules: raw.rules ?? {},
+    dir
+  };
+}
+function loadConfig(start, stopAt, onProblem) {
   let dir = path.resolve(start);
   const stop = stopAt ? path.resolve(stopAt) : path.parse(dir).root;
   for (; ; ) {
     const file = path.join(dir, CONFIG_FILE);
-    if (fs.existsSync(file)) {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-      return {
-        ...defaultConfig(dir),
-        ...raw,
-        ignorePaths: raw.ignorePaths ?? [],
-        rules: raw.rules ?? {},
-        dir
-      };
-    }
+    if (fs.existsSync(file)) return readConfig(file, dir, onProblem);
     if (dir === stop || path.dirname(dir) === dir) break;
     dir = path.dirname(dir);
   }
@@ -5148,7 +5177,8 @@ var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"
 var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
 function cdTarget(raw) {
   const target = raw.replace(/^["']|["']$/g, "");
-  return target === "-" || target.startsWith("~") || target.includes("$") ? void 0 : target;
+  if (/^(?:-[LPe@]*|--)$/.test(target)) return void 0;
+  return target.startsWith("~") || target.includes("$") ? void 0 : target;
 }
 function visitedDirs(command, cwd) {
   const dirs = [cwd];
@@ -5321,11 +5351,20 @@ function projectRoot(payload, filePath) {
   }
   return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
 }
+var configProblems = /* @__PURE__ */ new Set();
+function loadConfig2(start, stopAt) {
+  return loadConfig(start, stopAt, (problem) => configProblems.add(problem));
+}
+function displayPath(root, file) {
+  const abs = path7.resolve(root, file);
+  const rel = path7.relative(root, abs);
+  return toPosix(rel === "" || rel.startsWith("..") || path7.isAbsolute(rel) ? abs : rel);
+}
 function isCheckable(file) {
   return file.endsWith(".sql") || isEnvFile(file) || isCodeFile(file);
 }
 async function checkFile(abs, root, content) {
-  const config = loadConfig(path7.dirname(abs), root);
+  const config = loadConfig2(path7.dirname(abs), root);
   if (isIgnoredPath(abs, config)) return [];
   const overrides = content === void 0 ? void 0 : /* @__PURE__ */ new Map([[abs, content]]);
   const sqlFiles = [];
@@ -5345,7 +5384,7 @@ async function checkFile(abs, root, content) {
 function configFor(dir, root) {
   const rel = path7.relative(root, dir);
   const inside = rel === "" || !rel.startsWith("..") && !path7.isAbsolute(rel);
-  return inside ? loadConfig(dir, root) : loadConfig(root, root);
+  return inside ? loadConfig2(dir, root) : loadConfig2(root, root);
 }
 async function checkWatchedFiles(files, root) {
   const byDir = /* @__PURE__ */ new Map();
@@ -5441,16 +5480,16 @@ async function evaluate(action, root, payload) {
     case "write": {
       const abs = path7.resolve(root, action.filePath);
       if (!isCheckable(abs)) return void 0;
-      const config = loadConfig(path7.dirname(abs), root);
+      const config = loadConfig2(path7.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path7.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: displayPath(root, abs), what: payload.tool_name === "Write" ? "write" : "edit" };
     }
     case "postwrite": {
       const abs = path7.resolve(root, action.filePath);
       if (!isCheckable(abs) || !fs6.existsSync(abs)) return void 0;
       const findings = (await checkFile(abs, root, void 0)).filter((f) => f.severity !== "low");
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path7.relative(root, abs)), what: "write" };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: displayPath(root, abs), what: "write" };
     }
     case "shell": {
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
@@ -5497,12 +5536,12 @@ async function evaluate(action, root, payload) {
         if (i >= 0) ranks.splice(i, 1);
         else fresh.push(f);
       }
-      const findings = fresh.filter((f) => f.severity !== "low");
+      const findings = fresh.filter((f) => f.severity !== "low").map((f) => ({ ...f, file: displayPath(before.root, f.file) }));
       const files = [...new Set(findings.map((f) => f.file))];
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
-      const config = loadConfig(root);
+      const config = loadConfig2(root);
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
       const sbRoot = findSupabaseRoot(root, root);
       const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, config, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, config, { kind: "adhoc", label });
@@ -5555,9 +5594,8 @@ function render(dialect, event, outcome) {
     const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
     const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
-    const out = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
-    if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
-    return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
+    const out = hasHigh ? { decision: "block", reason: msg } : { hookSpecificOutput: { hookEventName, additionalContext: msg } };
+    return { stdout: JSON.stringify(out), exitCode: 0, decision: hasHigh ? "block" : "context" };
   }
   const action = outcome.decision === "deny" ? "blocked" : "warning";
   const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what });
@@ -5582,6 +5620,15 @@ function render(dialect, event, outcome) {
     decision: outcome.decision
   };
 }
+function withConfigProblems(result, dialect) {
+  if (configProblems.size === 0) return result;
+  const message = `supabase-guardrails: ${[...configProblems].join(" ")}`;
+  process.stderr.write(`${message}
+`);
+  if (dialect === "cursor") return result;
+  const out = result.stdout ? JSON.parse(result.stdout) : {};
+  return { ...result, stdout: JSON.stringify({ ...out, systemMessage: message }) };
+}
 function failOpen(dialect, event, err) {
   const message = `supabase-guardrails hook error (the action was allowed): ${err?.message ?? String(err)}`;
   process.stderr.write(`${message}
@@ -5602,6 +5649,7 @@ function log(file, entry) {
 }
 async function runHook(stdin, opts = {}) {
   const started = performance.now();
+  configProblems.clear();
   let payload = {};
   let dialect = opts.hint === "cursor" ? "cursor" : "claude";
   let event = "";
@@ -5618,7 +5666,7 @@ async function runHook(stdin, opts = {}) {
       return render(dialect, event, void 0);
     }
     const outcome = await evaluate(action, root, payload);
-    const result = render(dialect, event, outcome);
+    const result = withConfigProblems(render(dialect, event, outcome), dialect);
     log(opts.logFile, {
       dialect,
       event,
@@ -5626,6 +5674,7 @@ async function runHook(stdin, opts = {}) {
       target: outcome?.target,
       decision: result.decision,
       rules: outcome?.findings.map((f) => `${f.severity}:${f.ruleId}`) ?? [],
+      ...configProblems.size ? { configProblems: [...configProblems] } : {},
       ms: Math.round(performance.now() - started)
     });
     return result;

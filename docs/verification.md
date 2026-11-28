@@ -111,7 +111,7 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 159 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
+`npm test` runs 166 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
@@ -143,13 +143,13 @@ The Claude Code output format was implemented from the hooks documentation and t
 | `sed -i ... && false` (exit code 1) | `PostToolUseFailure` | **Found.** Same message, also as a blocking error |
 | `sed -i ...` that puts the line back | `PostToolUse` | No output, as intended |
 | `sleep 3 && sed -i ...` started in the background | `PostToolUse`, 0.15 s after the start | **Not found.** The hook ran before the file changed, and nothing ran when the command finished |
+| `sed -i ... && sleep 5` started in the background | `PostToolUse`, soon after the start | **Found.** The file had already changed when the hook ran |
 
 What this shows:
 
 - `decision: "block"` reaches the agent from both `PostToolUse` and `PostToolUseFailure`.
-- **Background commands are a gap.** Claude Code fires `PostToolUse` when a background command starts. A change made after that moment is not seen. A change already on disk when the hook runs would still be compared, but this was not tested. Any hook that looks at the result of a command has this limit. `PreToolUse` checks do not. This was observed once, on the version above.
-- On a high finding the agent received the same message twice, as the block reason and as added context.
-- The file was outside the project, so its path was shown as `../../../../private/tmp/...`.
+- **Background commands are a gap.** Claude Code fires `PostToolUse` when a background command starts. A change made after that moment is not seen. A change already on disk when the hook runs is found. Any hook that looks at the result of a command has this limit. `PreToolUse` checks do not. This was observed once, on the version above.
+- Two problems were found and fixed afterwards. On a high finding the agent received the same message twice, as the block reason and as added context: the context is no longer sent with a block. The file was outside the project, so its path was shown as `../../../../private/tmp/...`: such a file is now named by its full path. Both fixes were checked in a new live run.
 
 ### Live session: the hook log
 
@@ -171,10 +171,38 @@ The same session logged its hook calls with `--log`: 224 entries in about four h
   | `PostToolUse` for `Bash` | 77 | 4 ms | 35 ms |
   | `PreToolUse` for `Write` and `Edit` | 28 | 7 ms | 25 ms |
 
+### Live session: file writes and commands
+
+Same setup, again on a copy of the good fixture outside the repository.
+
+| Agent action | Result |
+| --- | --- |
+| `Write` a migration that creates a table without RLS | **Denied**, with `rls_disabled_in_public` and the SQL to paste. No file was written |
+| `Write` the same migration with the suggested SQL added | Allowed, no output |
+| `Edit` a migration to turn RLS off | **Denied.** The file did not change |
+| `Write` a `security definer` function without `search_path` (medium) | Allowed. The finding arrived once, as added context |
+| `Write` an env file with a fake `sb_secret_` key in a `NEXT_PUBLIC_` variable | **Denied**, with `service_role_key_exposed` |
+| `psql ... -c "delete from public.todos"` against a port nothing listens on | **Denied**, with `delete_without_where`. The command did not run |
+| `rm` of a migration file | The hook answered "ask". The command ran 31 s later. We did not see the confirmation dialog itself |
+
+### Live session: hooks written by `init`
+
+The package was packed with `npm pack` and installed into a fresh copy of the good fixture. `init --claude` wrote hooks that call `node "$CLAUDE_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs`. A new headless session (`claude -p`, Haiku) was started in that project and told to do two things:
+
+- `Write` a migration without RLS: **denied**.
+- Run `sed -i` to turn RLS off in a migration: **reported**. The agent received the finding, but described it as a report and not as a block. In the interactive sessions above the same output was shown as a blocking error. We did not look into the difference.
+
+### Live session: a broken config file
+
+A `supabase-guardrails.json` that was not valid JSON made every hook call fail open. A migration without RLS, denied a minute earlier, was written. Claude Code showed `supabase-guardrails hook error (the action was allowed)` to the user for both `PreToolUse` and `PostToolUse`. The agent did not receive it, so it could not know the checks were off.
+
+This is now fixed: the hooks use the default settings and report the problem (see [hooks](hooks.md#speed-and-failure-behavior)). In a new live run with the same broken file, the same write was denied.
+
 ### Not verified live in Claude Code
 
-- Denying a file write (`Write`, `Edit`, `MultiEdit`). All 28 writes in the session were allowed.
-- The Supabase MCP checks.
-- Hooks installed by `init` or by the plugin. The session used this repository's own settings, which call `dist/cli.cjs` directly.
+- The Supabase MCP checks. No Supabase MCP server was connected.
+- `supabase db push` with high findings in the migrations. This needs the Supabase CLI.
+- `MultiEdit`. Claude Code 2.1.332 has no such tool.
+- Hooks installed by the plugin, and hooks that run through `npx`.
 
 Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`. In the cloud agent session above, only the Cursor-format hooks ran: all 124 logged calls were Cursor payloads. If something differs in Claude Code, please open an issue with the payload, which `hook claude --log file` records.

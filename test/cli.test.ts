@@ -63,6 +63,14 @@ describe("CLI (bundled dist/cli.cjs)", () => {
     expect(cli(["check"], dir).code).toBe(0);
   });
 
+  it("stops with the file name when supabase-guardrails.json is broken", () => {
+    const dir = copyFixture("good");
+    fs.writeFileSync(path.join(dir, "supabase-guardrails.json"), "{ not json");
+    const r = cli(["check"], dir);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/supabase-guardrails\.json could not be read/);
+  });
+
   it("explains a rule", () => {
     const r = cli(["explain", "rls_disabled_in_public"], os.tmpdir());
     expect(r.code).toBe(0);

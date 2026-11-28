@@ -96,7 +96,9 @@ const CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\
 
 function cdTarget(raw: string): string | undefined {
   const target = raw.replace(/^["']|["']$/g, "");
-  return target === "-" || target.startsWith("~") || target.includes("$") ? undefined : target;
+  // `cd -`, and a flag with nothing after it (`cd -P` alone goes home), name no directory.
+  if (/^(?:-[LPe@]*|--)$/.test(target)) return undefined;
+  return target.startsWith("~") || target.includes("$") ? undefined : target;
 }
 
 /** Every directory a command works in, in order: the starting one, then each `cd` target. */

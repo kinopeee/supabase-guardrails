@@ -335,7 +335,21 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(out.reason).toContain("rls_disabled_in_public");
     expect(out.reason).toContain("supabase/migrations/20240101000000_init.sql");
     expect(out.reason).toContain("alter table public.todos enable row level security;");
-    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUse", additionalContext: out.reason });
+    // The block reason reaches the agent on its own; the same text as context would show it twice.
+    expect(out.hookSpecificOutput).toBeUndefined();
+  });
+
+  it("names a changed file outside the project by its full path", async () => {
+    const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sbg-outside-")));
+    fs.mkdirSync(path.join(other, "supabase", "migrations"), { recursive: true });
+    const file = path.join(other, "supabase", "migrations", "20240101000000_init.sql");
+    fs.writeFileSync(file, fs.readFileSync(migration("20240101000000_init.sql"), "utf8"));
+    const out = await bashThenPost(`cd ${other} && python3 gen.py`, () =>
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("enable row level security", "disable row level security")),
+    );
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain(file.split(path.sep).join("/"));
+    expect(out.reason).not.toContain("../");
   });
 
   it("blocks when a script creates a migration without RLS", async () => {
@@ -537,6 +551,9 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(possibleDirs("cd -- /workspace/app", "/repo")).not.toContain("/repo/--");
     // `cd -P` alone goes home; the cd on the next line is a separate command.
     expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).toContain("/workspace/sibling");
+    expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).not.toContain("/repo/-P");
+    // After the end-of-options marker, a name that starts with a dash is a directory.
+    expect(possibleDirs("cd -- -drafts && python3 gen.py", "/repo")).toContain("/repo/-drafts");
     // The same parsing decides which project `supabase db push` is checked against.
     expect(effectiveCwd("cd -- apps/web && supabase db push", "/repo")).toBe("/repo/apps/web");
   });
@@ -634,7 +651,7 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     const out = JSON.parse((await runHook(payload("PostToolUseFailure"))).stdout);
     expect(out.decision).toBe("block");
     expect(out.reason).toContain("rls_disabled_in_public");
-    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUseFailure", additionalContext: out.reason });
+    expect(out.hookSpecificOutput).toBeUndefined();
   });
 
   it("says nothing after a failed command that changed no watched file", async () => {
@@ -698,6 +715,61 @@ describe("fail-open behavior", () => {
     const r = await runHook("{not json", { hint: "cursor" });
     expect(r.exitCode).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({ permission: "allow" });
+  });
+
+  describe("a broken supabase-guardrails.json does not switch the checks off", () => {
+    const config = () => path.join(project, "supabase-guardrails.json");
+    const write = () => claude("PreToolUse", "Write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: VULNERABLE });
+
+    it("still denies a write when the file is not valid JSON, and tells the user", async () => {
+      fs.writeFileSync(config(), "{ not json");
+      const r = await runHook(write());
+      const out = JSON.parse(r.stdout);
+      expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(out.systemMessage).toContain("supabase-guardrails.json could not be read");
+      expect(out.systemMessage).toContain("The default settings are used.");
+      expect(r.decision).toBe("deny");
+    });
+
+    it("tells the user on an allowed call too", async () => {
+      fs.writeFileSync(config(), "{ not json");
+      const r = await runHook(claude("PreToolUse", "Write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: FIXED }));
+      expect(r.decision).toBe("allow");
+      expect(Object.keys(JSON.parse(r.stdout))).toEqual(["systemMessage"]);
+    });
+
+    it("still checks a shell command and the files it changes", async () => {
+      fs.writeFileSync(config(), "[]");
+      const denied = JSON.parse((await runHook(claude("PreToolUse", "Bash", { command: 'psql "$DATABASE_URL" -c "delete from public.todos"' }))).stdout);
+      expect(denied.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(denied.systemMessage).toContain("must contain a JSON object");
+
+      const id = "toolu_bash_broken_config";
+      const payload = (event: string) => JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "python3 gen.py" }, tool_use_id: id });
+      await runHook(payload("PreToolUse"));
+      fs.writeFileSync(path.join(project, "supabase/migrations/20240102000000_m.sql"), VULNERABLE);
+      const after = JSON.parse((await runHook(payload("PostToolUse"))).stdout);
+      expect(after.decision).toBe("block");
+      expect(after.systemMessage).toContain("must contain a JSON object");
+    });
+
+    it("drops only the setting that has the wrong type", async () => {
+      fs.writeFileSync(config(), JSON.stringify({ failOn: "never", ignorePaths: "supabase/**", rules: { rls_disabled_in_public: "off" } }));
+      const r = await runHook(write());
+      const out = JSON.parse(r.stdout);
+      // The valid rule override is kept, so the write is allowed; the two bad settings are reported.
+      expect(r.decision).toBe("allow");
+      expect(out.systemMessage).toContain('"failOn" must be');
+      expect(out.systemMessage).toContain('"ignorePaths" must be');
+      expect(out.systemMessage).not.toContain('"rules"');
+    });
+
+    it("does not add a message for Cursor, which has no field for it", async () => {
+      fs.writeFileSync(config(), "{ not json");
+      const out = JSON.parse((await runHook(cursorWrite("supabase/migrations/20240102000000_m.sql", VULNERABLE))).stdout);
+      expect(out.permission).toBe("deny");
+      expect(out.systemMessage).toBeUndefined();
+    });
   });
 
   it("allows unparseable SQL instead of blocking", async () => {
