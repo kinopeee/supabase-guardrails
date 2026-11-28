@@ -5221,6 +5221,119 @@ function sqlToolName(name) {
   const m = name.match(/(execute_sql|apply_migration)$/);
   return m ? m[1] : void 0;
 }
+function patchInputText(input) {
+  for (const key2 of ["patch", "diff", "input", "content"]) {
+    if (typeof input[key2] === "string") return input[key2];
+  }
+  return void 0;
+}
+function cleanPatchPath(file) {
+  return file.trim().replace(/^['"]|['"]$/g, "").replace(/^[ab]\//, "");
+}
+function applyOpenAiBody(current, body) {
+  const original = current.split("\n");
+  const out = [];
+  let cursor = 0;
+  for (const raw of body) {
+    if (raw.startsWith("@@")) continue;
+    const marker = raw[0];
+    const text = raw.slice(1);
+    if (marker === "+") {
+      out.push(text);
+      continue;
+    }
+    if (marker !== " " && marker !== "-") continue;
+    const index = original.indexOf(text, cursor);
+    if (index < 0) return void 0;
+    out.push(...original.slice(cursor, index));
+    if (marker === " ") out.push(text);
+    cursor = index + 1;
+  }
+  out.push(...original.slice(cursor));
+  return out.join("\n");
+}
+function applyUnifiedBody(current, body) {
+  const original = current.split("\n");
+  const out = [];
+  let cursor = 0;
+  let i = 0;
+  while (i < body.length) {
+    const hunk = body[i].match(/^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@/);
+    if (!hunk) {
+      i++;
+      continue;
+    }
+    const start = Math.max(0, Number(hunk[1]) - 1);
+    if (start < cursor) return void 0;
+    out.push(...original.slice(cursor, start));
+    cursor = start;
+    i++;
+    while (i < body.length && !body[i].startsWith("@@ ")) {
+      const raw = body[i];
+      const marker = raw[0];
+      const text = raw.slice(1);
+      if (marker === "\\") {
+        i++;
+        continue;
+      }
+      if (marker === "+") {
+        out.push(text);
+      } else if (marker === " " || marker === "-") {
+        if (original[cursor] !== text) return void 0;
+        if (marker === " ") out.push(text);
+        cursor++;
+      }
+      i++;
+    }
+  }
+  out.push(...original.slice(cursor));
+  return out.join("\n");
+}
+function parsePatchFiles(patch, root) {
+  const lines = patch.split("\n");
+  const files = [];
+  if (patch.includes("*** Begin Patch")) {
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^\*\*\* (Add|Update) File: (.+)$/);
+      if (!m) continue;
+      const filePath = cleanPatchPath(m[2]);
+      const body = [];
+      while (++i < lines.length && !lines[i].startsWith("*** ")) body.push(lines[i]);
+      if (m[1] === "Add") {
+        files.push({ filePath, content: body.filter((l) => l.startsWith("+")).map((l) => l.slice(1)).join("\n") });
+      } else {
+        let current = "";
+        try {
+          current = fs6.readFileSync(path7.resolve(root, filePath), "utf8");
+        } catch {
+          current = "";
+        }
+        files.push({ filePath, content: applyOpenAiBody(current, body) });
+      }
+      i--;
+    }
+    return files;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith("--- ")) continue;
+    const plus = lines[i + 1];
+    if (!plus?.startsWith("+++ ")) continue;
+    const filePath = cleanPatchPath(plus.slice(4));
+    if (filePath === "/dev/null") continue;
+    const body = [];
+    i += 2;
+    while (i < lines.length && !lines[i].startsWith("--- ")) body.push(lines[i++]);
+    let current = "";
+    try {
+      current = fs6.readFileSync(path7.resolve(root, filePath), "utf8");
+    } catch {
+      current = "";
+    }
+    files.push({ filePath, content: applyUnifiedBody(current, body) });
+    i--;
+  }
+  return files;
+}
 function normalize(payload, dialect, root) {
   const event = payload.hook_event_name ?? "";
   const tool = payload.tool_name ?? "";
@@ -5234,6 +5347,14 @@ function normalize(payload, dialect, root) {
   if (event === "afterFileEdit") return { kind: "none" };
   const filePath = input.file_path ?? input.path ?? input.target_file;
   const normalizedTool = tool.toLowerCase();
+  if (normalizedTool === "apply_patch") {
+    const patch = patchInputText(input);
+    if (!patch) return { kind: "none" };
+    const file = parsePatchFiles(patch, root).find((f) => isCheckable(f.filePath));
+    if (!file) return { kind: "none" };
+    if (isPost) return { kind: "postwrite", filePath: file.filePath };
+    return file.content === void 0 ? { kind: "none" } : { kind: "write", filePath: file.filePath, content: file.content };
+  }
   if (["write", "edit", "multiedit", "multi_edit", "strreplace"].includes(normalizedTool) && filePath) {
     if (isPost) return { kind: "postwrite", filePath };
     if (typeof input.content === "string") return { kind: "write", filePath, content: input.content };
@@ -5377,12 +5498,18 @@ function render(dialect, event, outcome) {
     };
   }
   if (dialect === "devin") {
-    const base = outcome.decision === "ask" ? formatAgentMessage(outcome.findings, { action: "blocked", target: outcome.target, what: outcome.what }) : agentMessage;
-    const reason = outcome.decision === "ask" ? `${base}
+    if (outcome.decision === "ask") {
+      const reason = `${agentMessage}
 
-Devin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : base;
+Devin cannot ask for confirmation from a PreToolUse hook. If the user did not explicitly request this exact action, stop and tell them what happened.`;
+      return {
+        stdout: JSON.stringify({ decision: "approve", reason }),
+        exitCode: 0,
+        decision: outcome.decision
+      };
+    }
     return {
-      stdout: JSON.stringify({ decision: "block", reason }),
+      stdout: JSON.stringify({ decision: "block", reason: agentMessage }),
       exitCode: 0,
       decision: outcome.decision
     };
@@ -5510,12 +5637,16 @@ function devinNodeLauncher(script) {
   const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node "$HOME/.nvm/versions/node"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
   return `${nodeBin}; [ -n "$NODE_BIN" ] && "$NODE_BIN" ${script}`;
 }
+function devinNpxLauncher(args) {
+  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node "$HOME/.nvm/versions/node"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
+  return `${nodeBin}; [ -n "$NODE_BIN" ] && "$(dirname "$NODE_BIN")/npx" ${args}`;
+}
 function devinHooksConfig(launcher) {
   const command = `${launcher} hook devin`;
   const entry = (matcher) => ({ matcher, hooks: [{ type: "command", command, timeout: 15 }] });
   return {
-    PreToolUse: [entry("^(write|edit|MultiEdit|exec|mcp__.*(execute_sql|apply_migration))$")],
-    PostToolUse: [entry("^(write|edit|MultiEdit)$")]
+    PreToolUse: [entry("^(write|edit|MultiEdit|apply_patch|exec|mcp__.*(execute_sql|apply_migration))$")],
+    PostToolUse: [entry("^(write|edit|MultiEdit|apply_patch)$")]
   };
 }
 function mergeCursorHooks(file, launcher) {
@@ -5608,7 +5739,7 @@ ${rules}`);
     if (mergeClaudeHooks(path8.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("devin")) {
-    const devinLauncher = launcher.startsWith("node node_modules/") ? devinNodeLauncher('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs') : launcher;
+    const devinLauncher = launcher.startsWith("node node_modules/") ? devinNodeLauncher('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs') : launcher.startsWith("npx ") ? devinNpxLauncher(launcher.slice(4)) : launcher;
     if (mergeDevinHooks(path8.join(cwd, ".devin", "hooks.v1.json"), devinLauncher)) done.push(".devin/hooks.v1.json (agent hooks)");
   }
   if (want("rules")) {

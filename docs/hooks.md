@@ -75,9 +75,9 @@ The Claude Code integration was verified by replaying payloads in the documented
 
 ## Devin specifics
 
-- Devin's tool names are lowercase `write`, `edit` and `exec`; `MultiEdit` is capitalized. The normalizer accepts those names as aliases for Claude's `Write`, `Edit` and `Bash` payloads.
+- Devin's tool names are lowercase `write`, `edit` and `exec`; `MultiEdit` is capitalized. Patch-based edits use `apply_patch` when the client exposes that tool. The normalizer accepts those names as aliases for Claude's `Write`, `Edit` and `Bash` payloads.
 - Devin passes the shell working directory as `tool_input.workdir`; `cwd` and `working_directory` are accepted too.
 - Devin sets `DEVIN_PROJECT_DIR` for command hooks. Project hooks are written to `.devin/hooks.v1.json` by `supabase-guardrails init --devin` (included in plain `init`).
 - The Devin plugin is `.devin-plugin/plugin.json` plus the root `hooks.json`. Its hook command uses `${PLUGIN_ROOT}/dist/cli.cjs`, so the plugin does not need an npm install step. Devin hook shells do not always include nvm or hosted-toolcache paths in `PATH`, so the launcher also probes those standard Node.js install locations.
 - In a Devin cloud session, a repository containing `.claude-plugin/` is not automatically active just because it was cloned. Install the plugin from Customize → Plugins, or commit `.devin/hooks.v1.json` for project hooks in local Devin surfaces.
-- Devin's documented hook output has `block` but no `ask`. `hook devin` therefore blocks actions that would be `ask` in Claude Code (for example deleting a migration) and tells the agent to stop and ask the user.
+- Devin's documented hook output has `approve` and `block` but no `ask`. High findings use `block`; actions that would be `ask` in Claude Code (for example deleting a migration) use `approve` with the warning in `reason`, because medium findings must not block.

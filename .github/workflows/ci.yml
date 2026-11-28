@@ -36,6 +36,13 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: node dist/cli.cjs --version
       - run: node dist/cli.cjs check test/fixtures/good
+      - name: Devin hook blocks an unsafe migration write
+        shell: bash
+        run: |
+          payload='{"hook_event_name":"PreToolUse","tool_name":"write","tool_input":{"file_path":"'"$GITHUB_WORKSPACE"'/test/fixtures/good/supabase/migrations/20240101000000_todos.sql","content":"create table public.ci_hook_test (id bigint primary key);"},"tool_use_id":"ci","session_id":"ci"}'
+          out=$(printf '%s' "$payload" | node dist/cli.cjs hook devin)
+          echo "$out"
+          grep -q '"decision":"block"' <<<"$out"
 
   action:
     name: Action smoke test

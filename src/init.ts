@@ -64,12 +64,17 @@ export function devinPluginLauncher(): string {
   return devinNodeLauncher('"\${PLUGIN_ROOT}/dist/cli.cjs"');
 }
 
+export function devinNpxLauncher(args: string): string {
+  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node "$HOME/.nvm/versions/node"/*/bin/node /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
+  return `${nodeBin}; [ -n "$NODE_BIN" ] && "$(dirname "$NODE_BIN")/npx" ${args}`;
+}
+
 export function devinHooksConfig(launcher: string): any {
   const command = `${launcher} hook devin`;
   const entry = (matcher: string) => ({ matcher, hooks: [{ type: "command", command, timeout: 15 }] });
   return {
-    PreToolUse: [entry("^(write|edit|MultiEdit|exec|mcp__.*(execute_sql|apply_migration))$")],
-    PostToolUse: [entry("^(write|edit|MultiEdit)$")],
+    PreToolUse: [entry("^(write|edit|MultiEdit|apply_patch|exec|mcp__.*(execute_sql|apply_migration))$")],
+    PostToolUse: [entry("^(write|edit|MultiEdit|apply_patch)$")],
   };
 }
 
@@ -160,7 +165,11 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
   }
   if (want("devin")) {
     // Devin sets DEVIN_PROJECT_DIR for command hooks.
-    const devinLauncher = launcher.startsWith("node node_modules/") ? devinNodeLauncher('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs') : launcher;
+    const devinLauncher = launcher.startsWith("node node_modules/")
+      ? devinNodeLauncher('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs')
+      : launcher.startsWith("npx ")
+        ? devinNpxLauncher(launcher.slice(4))
+        : launcher;
     if (mergeDevinHooks(path.join(cwd, ".devin", "hooks.v1.json"), devinLauncher)) done.push(".devin/hooks.v1.json (agent hooks)");
   }
   if (want("rules")) {

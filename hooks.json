@@ -1,7 +1,7 @@
 {
   "PreToolUse": [
     {
-      "matcher": "^(write|edit|MultiEdit|exec|mcp__.*(execute_sql|apply_migration))$",
+      "matcher": "^(write|edit|MultiEdit|apply_patch|exec|mcp__.*(execute_sql|apply_migration))$",
       "hooks": [
         {
           "type": "command",
@@ -13,7 +13,7 @@
   ],
   "PostToolUse": [
     {
-      "matcher": "^(write|edit|MultiEdit)$",
+      "matcher": "^(write|edit|MultiEdit|apply_patch)$",
       "hooks": [
         {
           "type": "command",

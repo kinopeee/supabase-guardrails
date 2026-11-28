@@ -354,12 +354,28 @@ describe("Devin cloud hooks", () => {
     expect(out.reason).toContain("enable row level security");
   });
 
-  it("blocks migration deletion because Devin has no ask decision", async () => {
+  it("approves migration deletion with a warning because Devin has no ask decision", async () => {
     const r = await runHook(devin("exec", { command: "rm supabase/migrations/20240101000000_init.sql", workdir: project }), { hint: "devin" });
     const out = JSON.parse(r.stdout);
-    expect(out.decision).toBe("block");
+    expect(out.decision).toBe("approve");
     expect(out.reason).toContain("cannot ask for confirmation");
     expect(r.decision).toBe("ask");
+  });
+
+  it("applies an apply_patch payload to the existing migration", async () => {
+    const patch = `*** Begin Patch
+*** Update File: supabase/migrations/20240101000000_init.sql
+@@
+ );
+-alter table public.todos enable row level security;
++alter table public.todos disable row level security;
+ create policy "own todos" on public.todos for all to authenticated
+*** End Patch
+`;
+    const r = await runHook(devin("apply_patch", { patch }), { hint: "devin" });
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("rls_disabled_in_public");
   });
 
   it("handles a lowercase PostToolUse write payload", async () => {

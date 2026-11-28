@@ -111,7 +111,7 @@ This tests the "first result in under a minute" goal.
 
 ## 5. Test suite
 
-`npm test` runs 124 tests, on Node 18, 20 and 22 in CI:
+`npm test` runs 126 tests on Node 22 in CI. The committed CLI and `hook devin` are smoke-tested on Node 18, 20 and 22:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
@@ -136,7 +136,7 @@ Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`.
 
 ## Devin
 
-A Devin cloud session (Ubuntu, Node 22) was used to capture the payloads Devin sends to hooks. Devin sends Claude-style `PreToolUse`/`PostToolUse` events, but the file tools are lowercase `write` and `edit`, shell is lowercase `exec`, and shell commands use `tool_input.workdir` rather than `cwd`.
+A Devin cloud session (Ubuntu, Node 22) was used to capture the payloads Devin sends to hooks. Devin sends Claude-style `PreToolUse`/`PostToolUse` events, but the file tools are lowercase `write` and `edit`, shell is lowercase `exec`, patch-based edits can use `apply_patch` (listed in Devin's hook documentation), and shell commands use `tool_input.workdir` rather than `cwd`.
 
 The original implementation did not block those payloads because it recognized only Claude's capitalized tool names. After adding the Devin dialect, the two captured dangerous payloads were replayed through `hook devin`:
 
@@ -149,4 +149,4 @@ A separate live probe in the same cloud session confirmed that Devin enforces a 
 
 The `.devin-plugin` packaging was also installed as a personal plugin and tested in a fresh cloud session. The hook did fire, but the first version exited with `node: command not found`: Devin hook shells use a minimal `PATH` (`/usr/local/bin`, `/usr/bin` and similar), while Node.js was installed under `/opt/hostedtoolcache/node/...` and `~/.nvm/versions/node/...`. The hook environment did set both `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` to the uploaded plugin cache. The final launcher probes those Node.js locations; the exact plugin command was replayed with that restricted `PATH` and blocked the captured RLS-less migration payload.
 
-Devin does not document an `ask` decision for `PreToolUse` output. `hook devin` therefore blocks the small number of actions that are `ask` in Claude Code, such as deleting an existing migration, and tells the agent to stop and ask the user.
+Devin does not document an `ask` decision for `PreToolUse` output. Medium findings must not block, so `hook devin` returns `decision: "approve"` with the warning in `reason` for actions that are `ask` in Claude Code, such as deleting an existing migration. High findings still return `decision: "block"`.
