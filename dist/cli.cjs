@@ -5500,10 +5500,14 @@ function claudeHooksConfig(launcher) {
   const entry = (matcher) => ({ matcher, hooks: [{ type: "command", command, timeout: 15 }] });
   return {
     hooks: {
-      PreToolUse: [entry("Write|write|Edit|edit|MultiEdit|Bash|exec|mcp__.*(execute_sql|apply_migration)")],
-      PostToolUse: [entry("Write|write|Edit|edit|MultiEdit")]
+      PreToolUse: [entry("Write|Edit|MultiEdit|Bash|mcp__.*(execute_sql|apply_migration)")],
+      PostToolUse: [entry("Write|Edit|MultiEdit")]
     }
   };
+}
+function devinNodeLauncher(script) {
+  const nodeBin = 'NODE_BIN="$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node /home/ubuntu/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node 2>/dev/null | head -n 1)"';
+  return `${nodeBin}; [ -n "$NODE_BIN" ] && "$NODE_BIN" ${script}`;
 }
 function devinHooksConfig(launcher) {
   const command = `${launcher} hook devin`;
@@ -5603,7 +5607,7 @@ ${rules}`);
     if (mergeClaudeHooks(path8.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("devin")) {
-    const devinLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$DEVIN_PROJECT_DIR"/node_modules/') : launcher;
+    const devinLauncher = launcher.startsWith("node node_modules/") ? devinNodeLauncher('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs') : launcher;
     if (mergeDevinHooks(path8.join(cwd, ".devin", "hooks.v1.json"), devinLauncher)) done.push(".devin/hooks.v1.json (agent hooks)");
   }
   if (want("rules")) {

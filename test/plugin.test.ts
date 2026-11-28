@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { claudeHooksConfig, cursorHooksConfig, devinHooksConfig } from "../src/init";
+import { claudeHooksConfig, cursorHooksConfig, devinHooksConfig, devinPluginLauncher } from "../src/init";
 import { FIXTURES } from "./helpers";
 
 const ROOT = path.join(__dirname, "..");
@@ -32,7 +32,7 @@ describe("plugin packaging", () => {
     const m = json(".devin-plugin/plugin.json");
     expect(m.name).toBe("supabase-guardrails");
     expect(m.version).toBe(json("package.json").version);
-    expect(json("hooks.json")).toEqual(devinHooksConfig('node "${PLUGIN_ROOT}/dist/cli.cjs"'));
+    expect(json("hooks.json")).toEqual(devinHooksConfig(devinPluginLauncher()));
     expect(fs.existsSync(path.join(ROOT, "dist/cli.cjs"))).toBe(true);
     expect(fs.existsSync(path.join(ROOT, "skills/supabase-db-safety/SKILL.md"))).toBe(true);
   });

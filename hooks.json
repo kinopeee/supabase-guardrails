@@ -5,7 +5,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "node \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
+          "command": "NODE_BIN=\"$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node /home/ubuntu/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node 2>/dev/null | head -n 1)\"; [ -n \"$NODE_BIN\" ] && \"$NODE_BIN\" \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
           "timeout": 15
         }
       ]
@@ -17,7 +17,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "node \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
+          "command": "NODE_BIN=\"$(command -v node 2>/dev/null || ls -1 /opt/hostedtoolcache/node/*/x64/bin/node /home/ubuntu/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node 2>/dev/null | head -n 1)\"; [ -n \"$NODE_BIN\" ] && \"$NODE_BIN\" \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
           "timeout": 15
         }
       ]

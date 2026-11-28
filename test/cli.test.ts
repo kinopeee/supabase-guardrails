@@ -85,6 +85,8 @@ describe("init", () => {
     fs.mkdirSync(path.join(dir, ".cursor"));
     fs.writeFileSync(path.join(dir, ".cursor", "hooks.json"), JSON.stringify({ version: 1, hooks: { stop: [{ command: "./notify.sh" }] } }));
     fs.writeFileSync(path.join(dir, "AGENTS.md"), "# My app\n\nUse pnpm.\n");
+    fs.mkdirSync(path.join(dir, "node_modules", "supabase-guardrails", "dist"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "node_modules", "supabase-guardrails", "dist", "cli.cjs"), "// test\n");
 
     expect(cli(["init"], dir).code).toBe(0);
     expect(cli(["init"], dir).code).toBe(0);
@@ -103,6 +105,8 @@ describe("init", () => {
     expect(devin.PreToolUse).toHaveLength(1);
     expect(devin.PreToolUse[0].matcher).toContain("exec");
     expect(devin.PreToolUse[0].hooks[0].command).toContain("hook devin");
+    expect(devin.PreToolUse[0].hooks[0].command).toContain("NODE_BIN");
+    expect(devin.PreToolUse[0].hooks[0].command).toContain('"$DEVIN_PROJECT_DIR"/node_modules/supabase-guardrails/dist/cli.cjs');
 
     const agents = fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8");
     expect(agents.startsWith("# My app")).toBe(true);
