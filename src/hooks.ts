@@ -203,7 +203,7 @@ function ensureStateDir(): string {
  */
 type FileState = [mtimeMs: number, size: number, sha1: string];
 /** A finding by fingerprint, and by rule and message so it is still recognized after its file is renamed. */
-type KnownFinding = [fingerprint: string, key: string];
+type KnownFinding = [fingerprint: string, key: string, severity: Finding["severity"]];
 const MAX_HASHED_BYTES = 512 * 1024;
 
 function findingKey(f: Finding): string {
@@ -261,7 +261,7 @@ async function saveShellSnapshot(payload: any, root: string, cwd: string, comman
       if (sb) dirs.add(sb);
     }
     const files = watchedFiles([...dirs]);
-    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f)]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f), f.severity]);
     const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known };
     ensureStateDir();
     fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 0o600 });
@@ -326,13 +326,17 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const now = await checkWatchedFiles(recheck, before.root);
       // A finding is old when its fingerprint was there before, or, for a renamed file (the path is
       // part of the fingerprint), when the same rule and message were there and are not accounted for yet.
-      const knownPrints = new Set((before.known ?? []).map((k) => k[0]));
+      // A known finding whose severity went up is new too: the same view statement turns from a
+      // warning into an RLS bypass once the table it reads gets RLS.
+      const knownPrints = new Map((before.known ?? []).map((k) => [k[0], k[2]]));
       const unmatched = new Map<string, number>();
       for (const [, key] of before.known ?? []) unmatched.set(key, (unmatched.get(key) ?? 0) + 1);
       const fresh: Finding[] = [];
       for (const f of now) {
         if (!knownPrints.has(f.fingerprint)) continue;
         unmatched.set(findingKey(f), (unmatched.get(findingKey(f)) ?? 0) - 1);
+        const was = knownPrints.get(f.fingerprint);
+        if (was && SEVERITY_RANK[f.severity] > SEVERITY_RANK[was]) fresh.push(f);
       }
       for (const f of now) {
         if (knownPrints.has(f.fingerprint)) continue;

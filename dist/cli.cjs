@@ -5390,7 +5390,7 @@ async function saveShellSnapshot(payload, root, cwd, command) {
       if (sb) dirs.add(sb);
     }
     const files = watchedFiles([...dirs]);
-    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f)]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity]);
     const snapshot = { root, dirs: [...dirs], files, known };
     ensureStateDir();
     fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
@@ -5448,13 +5448,15 @@ async function evaluate(action, root, payload) {
       const touched = new Set(changed.map((f) => path7.dirname(f)));
       const recheck = Object.keys(after).filter((f) => touched.has(path7.dirname(f)));
       const now = await checkWatchedFiles(recheck, before.root);
-      const knownPrints = new Set((before.known ?? []).map((k) => k[0]));
+      const knownPrints = new Map((before.known ?? []).map((k) => [k[0], k[2]]));
       const unmatched = /* @__PURE__ */ new Map();
       for (const [, key2] of before.known ?? []) unmatched.set(key2, (unmatched.get(key2) ?? 0) + 1);
       const fresh = [];
       for (const f of now) {
         if (!knownPrints.has(f.fingerprint)) continue;
         unmatched.set(findingKey(f), (unmatched.get(findingKey(f)) ?? 0) - 1);
+        const was = knownPrints.get(f.fingerprint);
+        if (was && SEVERITY_RANK[f.severity] > SEVERITY_RANK[was]) fresh.push(f);
       }
       for (const f of now) {
         if (knownPrints.has(f.fingerprint)) continue;

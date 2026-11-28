@@ -469,6 +469,26 @@ describe("Claude Code hooks: files changed by a Bash command", () => {
     expect(out.decision).toBe("block");
   });
 
+  it("reports a known finding again when the command raised its severity", async () => {
+    const view = "create view public.all_orders as select * from public.orders;\n";
+    fs.writeFileSync(migration("20240102000000_orders.sql"), `${ORDERS}${view}`);
+    const rls = `alter table public.orders enable row level security;\n${ORDERS_POLICY}`;
+    const out = await bashThenPost("python3 add_rls.py", () => fs.writeFileSync(migration("20240103000000_orders_rls.sql"), rls));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("security_definer_view");
+    expect(out.reason).toContain("bypasses those policies");
+  });
+
+  it("stays quiet about a known high finding that the command did not make worse", async () => {
+    const view = "create view public.all_orders as select * from public.orders;\n";
+    const rls = `alter table public.orders enable row level security;\n${ORDERS_POLICY}`;
+    fs.writeFileSync(migration("20240102000000_orders.sql"), `${ORDERS}${view}`);
+    fs.writeFileSync(migration("20240103000000_orders_rls.sql"), rls);
+    fs.writeFileSync(migration("20240104000000_more.sql"), "-- placeholder\n");
+    const out = await bashThenPost("python3 annotate.py", () => fs.appendFileSync(migration("20240104000000_more.sql"), "-- note\n"));
+    expect(out).toBeUndefined();
+  });
+
   it("does not report old problems as new when a migration is renamed", async () => {
     fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
     const out = await bashThenPost("git mv a b", () => fs.renameSync(migration("20240101500000_old.sql"), migration("20240101500001_old.sql")));
