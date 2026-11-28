@@ -27,6 +27,8 @@ jobs:
     name: Runtime smoke (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     strategy:
+      # One failing version must not cancel the others: that hid a failing test before.
+      fail-fast: false
       matrix:
         node: [18, 20, 22]
     steps:
@@ -43,6 +45,26 @@ jobs:
           out=$(printf '%s' "$payload" | node dist/cli.cjs hook devin)
           echo "$out"
           grep -q '"decision":"block"' <<<"$out"
+
+  # The test runner needs Node 20+, but the bundled CLI supports Node 18 (see "engines").
+  node18:
+    name: Bundled CLI on Node 18
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18
+      - name: Good fixture passes
+        run: node dist/cli.cjs check test/fixtures/good
+      - name: Bad fixture fails with exit code 1 (findings, not a crash)
+        run: |
+          code=0
+          node dist/cli.cjs check test/fixtures/bad > /dev/null || code=$?
+          if [ "$code" -ne 1 ]; then
+            echo "Expected exit code 1 for the bad fixture, got $code."
+            exit 1
+          fi
 
   action:
     name: Action smoke test

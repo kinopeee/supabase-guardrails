@@ -31,6 +31,11 @@ describe("CLI (bundled dist/cli.cjs)", () => {
     expect(r.stdout).toMatch(/^::warning file=.*update_without_where/m);
   });
 
+  it("makes annotation paths relative to GITHUB_WORKSPACE, so they attach to files in the PR", () => {
+    const r = cli(["check", "--format", "github"], path.join(FIXTURES, "bad"), undefined, { GITHUB_WORKSPACE: path.join(FIXTURES, "..", "..") });
+    expect(r.stdout).toMatch(/^::error file=test\/fixtures\/bad\/supabase\/migrations\/20240101000000_todos_without_rls\.sql,line=3,/m);
+  });
+
   it("writes a job summary when GITHUB_STEP_SUMMARY is set", () => {
     const summary = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sbg-sum-")), "summary.md");
     cli(["check", "--format", "github"], path.join(FIXTURES, "bad"), undefined, { GITHUB_STEP_SUMMARY: summary });
@@ -100,6 +105,9 @@ describe("init", () => {
     const claude = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
     expect(claude.hooks.PreToolUse).toHaveLength(1);
     expect(claude.hooks.PreToolUse[0].hooks[0].command).toContain("hook claude");
+    expect(claude.hooks.PostToolUse[0].matcher).toBe("Write|Edit|MultiEdit|Bash");
+    expect(claude.hooks.PostToolUseFailure).toHaveLength(1);
+    expect(claude.hooks.PostToolUseFailure[0].matcher).toBe("Bash");
 
     const devin = JSON.parse(fs.readFileSync(path.join(dir, ".devin", "hooks.v1.json"), "utf8"));
     expect(devin.PreToolUse).toHaveLength(1);
@@ -124,5 +132,39 @@ describe("init", () => {
     expect(command).toContain('$(dirname "$NODE_BIN")/npx');
     expect(command).toContain("supabase-guardrails@");
     expect(command).toContain("hook devin");
+  });
+
+  it("upgrades the PostToolUse matcher written by an older version, but not an edited one", () => {
+    const dir = copyFixture("good");
+    const settings = path.join(dir, ".claude", "settings.json");
+    const write = (matcher: string) => {
+      fs.mkdirSync(path.dirname(settings), { recursive: true });
+      fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher, hooks: [{ type: "command", command: "npx --yes supabase-guardrails@0.1.0 hook claude" }] }] } }));
+    };
+    const matcherAfterInit = () => {
+      expect(cli(["init", "--claude"], dir).code).toBe(0);
+      return JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUse.map((m: any) => m.matcher);
+    };
+    write("Write|Edit|MultiEdit");
+    expect(matcherAfterInit()).toEqual(["Write|Edit|MultiEdit|Bash"]);
+    expect(JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUseFailure[0].matcher).toBe("Bash");
+    write("Write");
+    expect(matcherAfterInit()).toEqual(["Write"]);
+  });
+
+  it("keeps the user's own hook on its old matcher when it shares a group with ours", () => {
+    const dir = copyFixture("good");
+    const settings = path.join(dir, ".claude", "settings.json");
+    const ours = { type: "command", command: "npx --yes supabase-guardrails@0.1.0 hook claude" };
+    const theirs = { type: "command", command: "./format.sh" };
+    fs.mkdirSync(path.dirname(settings), { recursive: true });
+    fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write|Edit|MultiEdit", hooks: [ours, theirs] }] } }));
+    expect(cli(["init", "--claude"], dir).code).toBe(0);
+    expect(cli(["init", "--claude"], dir).code).toBe(0);
+    const post = JSON.parse(fs.readFileSync(settings, "utf8")).hooks.PostToolUse;
+    expect(post).toHaveLength(2);
+    expect(post[0]).toEqual({ matcher: "Write|Edit|MultiEdit", hooks: [theirs] });
+    expect(post[1].matcher).toBe("Write|Edit|MultiEdit|Bash");
+    expect(post[1].hooks).toEqual([ours]);
   });
 });

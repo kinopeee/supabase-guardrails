@@ -57,6 +57,33 @@ export function findSupabaseRoot(dir: string, stopAt: string): string | undefine
   }
 }
 
+/**
+ * Folders under `root` that contain a `supabase/` folder (monorepos keep it in apps/web and the like).
+ * The walk is shallow and capped so a hook call stays fast.
+ */
+export function nestedSupabaseRoots(root: string, maxDepth = 3, maxDirs = 2000): string[] {
+  const out: string[] = [];
+  let seen = 0;
+  const visit = (dir: string, depth: number): void => {
+    if (++seen > maxDirs) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const sub = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    if (sub.includes("supabase")) out.push(dir);
+    if (depth >= maxDepth) return;
+    for (const name of sub) {
+      if (SKIP_DIRS.has(name) || name.startsWith(".") || name === "supabase") continue;
+      visit(path.join(dir, name), depth + 1);
+    }
+  };
+  visit(path.resolve(root), 0);
+  return out;
+}
+
 function listDir(dir: string): string[] {
   try {
     return fs.readdirSync(dir);

@@ -4,11 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
-import { findSupabaseRoot, migrationFiles, toPosix } from "./project";
+import { findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
 import { parseApplyPatch, type PatchedFile } from "./patch";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude" | "devin";
@@ -19,6 +19,7 @@ type Action =
   | { kind: "patchwrite"; files: PatchedFile[] }
   | { kind: "patchpost"; files: PatchedFile[] }
   | { kind: "shell"; command: string; cwd?: string }
+  | { kind: "postshell" }
   | { kind: "sql"; tool: string; sql: string; migrationName?: string }
   | { kind: "none" };
 
@@ -28,6 +29,8 @@ interface HookOutcome {
   findings: Finding[];
   target: string;
   what: "write" | "edit" | "command" | "SQL";
+  /** Findings span several files, so the message names the file of each one. */
+  showFile?: boolean;
 }
 
 export interface HookResult {
@@ -44,7 +47,7 @@ export function detectDialect(payload: any, hint?: string): Dialect {
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
-  if (/^(PreToolUse|PostToolUse)$/.test(payload?.hook_event_name ?? "")) return "claude";
+  if (/^(PreToolUse|PostToolUse|PostToolUseFailure)$/.test(payload?.hook_event_name ?? "")) return "claude";
   return hint === "cursor" ? "cursor" : "claude";
 }
 
@@ -82,7 +85,8 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const event: string = payload.hook_event_name ?? "";
   const tool: string = payload.tool_name ?? "";
   const input = parseMaybeJson(payload.tool_input);
-  const isPost = /^(postToolUse|PostToolUse)$/.test(event);
+  // A Bash command that exits non-zero fires PostToolUseFailure instead of PostToolUse; it may still have changed files.
+  const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
 
   if (event === "beforeShellExecution") return { kind: "shell", command: payload.command ?? "", cwd: payload.cwd || undefined };
   if (event === "beforeMCPExecution") {
@@ -113,6 +117,12 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
     const edits = Array.isArray(input.edits) ? input.edits : [input];
     const next = applyEdits(current, edits);
     return next === undefined ? { kind: "none" } : { kind: "write", filePath, content: next };
+  }
+  if (tool === "Bash" || tool === "Shell") {
+    if (isPost && dialect === "claude") return { kind: "postshell" };
+    if (typeof input.command === "string") {
+      return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || undefined };
+    }
   }
   if ((normalizedTool === "bash" || normalizedTool === "shell" || normalizedTool === "exec") && !isPost && typeof input.command === "string") {
     return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || input.workdir || undefined };
@@ -155,7 +165,144 @@ async function checkFile(abs: string, root: string, content: string | undefined)
   return activeFindings(res.findings);
 }
 
-async function evaluate(action: Action, root: string, payload: any): Promise<HookOutcome | undefined> {
+/**
+ * Checks the watched files as whole folders: files in one folder share a config, and migrations are
+ * replayed together. Findings are reported for every file given, not only the edited one, because an
+ * edit to one migration can open a table that an earlier migration created.
+ */
+/** The config for a folder. Outside the project root the walk up never meets the project's config, so use it directly. */
+function configFor(dir: string, root: string): Config {
+  const rel = path.relative(root, dir);
+  const inside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return inside ? loadConfig(dir, root) : loadConfig(root, root);
+}
+
+async function checkWatchedFiles(files: string[], root: string): Promise<Finding[]> {
+  const byDir = new Map<string, string[]>();
+  for (const f of files) byDir.set(path.dirname(f), [...(byDir.get(path.dirname(f)) ?? []), f]);
+  const out: Finding[] = [];
+  for (const [dir, group] of byDir) {
+    const config = configFor(dir, root);
+    const wanted = group.filter((f) => !isIgnoredPath(f, config));
+    if (wanted.length === 0) continue;
+    const sqlFiles = wanted.filter((f) => f.endsWith(".sql"));
+    const otherFiles = wanted.filter((f) => !f.endsWith(".sql"));
+    const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, onlyFiles: new Set(wanted) });
+    out.push(...activeFindings(res.findings));
+  }
+  return out;
+}
+
+/** Private to the user: on a shared /tmp another account could otherwise own the folder or read the file lists. */
+function stateDir(): string {
+  if (process.env.SUPABASE_GUARDRAILS_STATE_DIR) return process.env.SUPABASE_GUARDRAILS_STATE_DIR;
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  return path.join(os.tmpdir(), `supabase-guardrails-hooks${uid}`);
+}
+
+function ensureStateDir(): string {
+  const dir = stateDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // mkdir leaves an existing folder as it is, so a folder someone else made first must not be trusted.
+  if (!process.env.SUPABASE_GUARDRAILS_STATE_DIR && typeof process.getuid === "function") {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory() || st.uid !== process.getuid()) throw new Error(`${dir} is not owned by the current user`);
+    if (st.mode & 0o077) fs.chmodSync(dir, 0o700);
+  }
+  return dir;
+}
+
+/**
+ * A shell command can rewrite a migration or an env file with any tool (sed -i, python, git checkout),
+ * and the command text does not say what the result will be. So before the command we note mtime,
+ * size and a content hash of the watched files and the findings that already exist, and afterwards
+ * we re-check the folders where something differs and report only findings that are new.
+ */
+type FileState = [mtimeMs: number, size: number, sha1: string];
+/** A finding by fingerprint, and by rule and message so it is still recognized after its file is renamed. */
+/** `dir` is the folder of the finding's file: an old finding can only stand in for a renamed one if its folder was re-checked. */
+type KnownFinding = [fingerprint: string, key: string, severity: Finding["severity"], dir: string];
+const MAX_HASHED_BYTES = 512 * 1024;
+
+function findingKey(f: Finding): string {
+  return `${f.ruleId}\0${f.message}`;
+}
+
+interface ShellSnapshot {
+  root: string;
+  /** Folders whose `.env*` files and `supabase/migrations/*.sql` are watched. */
+  dirs: string[];
+  files: Record<string, FileState>;
+  /** The findings that were there before the command. */
+  known: KnownFinding[];
+}
+
+function watchedFiles(dirs: string[], migrationsOnly = false): Record<string, FileState> {
+  const out: Record<string, FileState> = {};
+  for (const dir of dirs) {
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      // The folder may be gone after the command.
+    }
+    const envs = migrationsOnly ? [] : names.filter((n) => isEnvFile(n)).map((n) => path.join(dir, n));
+    const files = [...envs, ...migrationFiles(dir)];
+    for (const f of files) {
+      try {
+        const st = fs.statSync(f);
+        if (!st.isFile()) continue;
+        // The hash catches rewrites that keep mtime and size (cp -p, touch -r).
+        const sha1 = st.size <= MAX_HASHED_BYTES ? createHash("sha1").update(fs.readFileSync(f)).digest("hex") : "";
+        out[f] = [st.mtimeMs, st.size, sha1];
+      } catch {
+        // Deleted in between: nothing to check.
+      }
+    }
+  }
+  return out;
+}
+
+function snapshotPath(toolUseId: string): string {
+  return path.join(stateDir(), createHash("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
+}
+
+async function saveShellSnapshot(payload: any, root: string, cwd: string, command: string): Promise<void> {
+  if (!payload.tool_use_id) return;
+  try {
+    // Every folder the command works in is watched, even when it has no supabase/ folder yet:
+    // the command may create the first migration there. Supabase folders anywhere under the root
+    // are watched too, because a command can name a file by path without entering its folder.
+    const dirs = new Set<string>([path.resolve(root), ...nestedSupabaseRoots(root)]);
+    for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
+      dirs.add(start);
+      const sb = findSupabaseRoot(start, root);
+      if (sb) dirs.add(sb);
+    }
+    const files = watchedFiles([...dirs]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f): KnownFinding => [f.fingerprint, findingKey(f), f.severity, path.dirname(path.resolve(root, f.file))]);
+    const snapshot: ShellSnapshot = { root, dirs: [...dirs], files, known };
+    ensureStateDir();
+    fs.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 0o600 });
+  } catch (err) {
+    // Without a snapshot the post-command check is skipped; the command itself is not affected.
+    process.stderr.write(`supabase-guardrails: could not record files before the command: ${(err as Error)?.message ?? String(err)}\n`);
+  }
+}
+
+function takeShellSnapshot(payload: any): ShellSnapshot | undefined {
+  if (!payload.tool_use_id) return undefined;
+  const file = snapshotPath(payload.tool_use_id);
+  try {
+    const snapshot = JSON.parse(fs.readFileSync(file, "utf8")) as ShellSnapshot;
+    fs.rmSync(file, { force: true });
+    return snapshot;
+  } catch {
+    return undefined;
+  }
+}
+
+async function evaluate(action: Action, root: string, payload: any, dialect: Dialect): Promise<HookOutcome | undefined> {
   switch (action.kind) {
     case "write": {
       const abs = path.resolve(root, action.filePath);
@@ -201,10 +348,70 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: targets.join(", "), what: "write" };
     }
     case "shell": {
-      const cwd = action.cwd && path.isAbsolute(action.cwd) ? action.cwd : root;
-      const config = loadConfig(cwd, root);
+      // Claude Code reports the shell's current directory as the payload's top-level cwd.
+      const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path.isAbsolute(d)) ?? root;
+      const config = configFor(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
+      // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
+      if (dialect === "claude" && verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
+        await saveShellSnapshot(payload, root, cwd, action.command);
+      }
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
+    }
+    case "postshell": {
+      const before = takeShellSnapshot(payload);
+      if (!before) return undefined;
+      // Search again for nested supabase folders: the command may have created one without a cd.
+      // Only its migrations count as new: env files next to it were not recorded before the command,
+      // so we cannot tell whether the command changed them.
+      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
+      // Changed, new and deleted files: deleting the migration that enabled RLS opens the table too.
+      const changed = [...new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
+        const was = before.files[f];
+        const now = after[f];
+        return !was || !now || was[0] !== now[0] || was[1] !== now[1] || was[2] !== now[2];
+      });
+      if (changed.length === 0) return undefined;
+      const touched = new Set(changed.map((f) => path.dirname(f)));
+      const recheck = Object.keys(after).filter((f) => touched.has(path.dirname(f)));
+      const now = await checkWatchedFiles(recheck, before.root);
+      // A finding is old when its fingerprint was there before with at least the same severity.
+      // A known finding whose severity went up is new: the same view statement turns from a warning
+      // into an RLS bypass once the table it reads gets RLS.
+      const rank = (sev: Finding["severity"] | undefined): number => (sev ? SEVERITY_RANK[sev] : SEVERITY_RANK.high);
+      const known = before.known ?? [];
+      const knownPrints = new Map(known.map((k) => [k[0], k[2]]));
+      const nowPrints = new Set(now.map((f) => f.fingerprint));
+      // The path is part of the fingerprint, so a renamed file gives new fingerprints. Old findings
+      // from the re-checked folders that are gone under their old fingerprint can stand in for
+      // them, one for one, by rule and message. Findings from folders that were not re-checked
+      // cannot: they are still there and say nothing about this change.
+      const gone = new Map<string, number[]>();
+      for (const [print, key, sev, dir] of known) {
+        if (nowPrints.has(print) || !touched.has(dir)) continue;
+        gone.set(key, [...(gone.get(key) ?? []), rank(sev)]);
+      }
+      const fresh: Finding[] = [];
+      // Most severe first: then a less severe finding cannot take the old match a more severe one needs.
+      const bySeverity = [...now].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+      for (const f of bySeverity) {
+        if (knownPrints.has(f.fingerprint)) {
+          if (SEVERITY_RANK[f.severity] > rank(knownPrints.get(f.fingerprint))) fresh.push(f);
+          continue;
+        }
+        const ranks = gone.get(findingKey(f)) ?? [];
+        // Use the least severe old finding that was at least as severe, so a more severe one stays
+        // available for a later match. With none, this finding is new or got worse while moving; the
+        // less severe old ones are left for other findings, so the result does not depend on the order.
+        ranks.sort((a, b) => a - b);
+        const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
+        if (i >= 0) ranks.splice(i, 1);
+        else fresh.push(f);
+      }
+      const findings = fresh.filter((f) => f.severity !== "low");
+      const files = [...new Set(findings.map((f) => f.file))];
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig(root);
@@ -249,10 +456,10 @@ const DEDUPE_WINDOW_MS = 120_000;
 function claimOnce(payload: any, phase: string): boolean {
   const id = payload.tool_use_id;
   if (!id) return true;
-  const dir = process.env.SUPABASE_GUARDRAILS_STATE_DIR || path.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const dir = stateDir();
   const lock = path.join(dir, createHash("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    ensureStateDir();
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 3600_000;
       for (const f of fs.readdirSync(dir)) {
@@ -286,9 +493,10 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
 
   if (outcome.phase === "post") {
     const hasHigh = outcome.findings.some((f) => f.severity === "high");
-    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write" });
+    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
-    const out: any = { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: msg } };
+    const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
+    const out: any = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
     if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
     return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
   }
@@ -377,7 +585,7 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
     if (action.kind === "none" || !claimOnce(payload, phase)) {
       return render(dialect, event, undefined);
     }
-    const outcome = await evaluate(action, root, payload);
+    const outcome = await evaluate(action, root, payload, dialect);
     const result = render(dialect, event, outcome);
     log(opts.logFile, {
       dialect,

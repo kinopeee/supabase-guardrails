@@ -3391,6 +3391,28 @@ function findSupabaseRoot(dir, stopAt) {
     d = path3.dirname(d);
   }
 }
+function nestedSupabaseRoots(root, maxDepth = 3, maxDirs = 2e3) {
+  const out = [];
+  let seen = 0;
+  const visit = (dir, depth) => {
+    if (++seen > maxDirs) return;
+    let entries = [];
+    try {
+      entries = fs2.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const sub = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    if (sub.includes("supabase")) out.push(dir);
+    if (depth >= maxDepth) return;
+    for (const name of sub) {
+      if (SKIP_DIRS.has(name) || name.startsWith(".") || name === "supabase") continue;
+      visit(path3.join(dir, name), depth + 1);
+    }
+  };
+  visit(path3.resolve(root), 0);
+  return out;
+}
 function listDir(dir) {
   try {
     return fs2.readdirSync(dir);
@@ -5138,7 +5160,8 @@ function formatAgentMessage(findings, ctx) {
   const next = ctx.what === "command" || ctx.what === "SQL" ? "Nothing was executed. Follow the fix below: retry only with the corrected version, or stop and tell the user if the fix says the agent should not run this." : `Nothing was written. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.`;
   const head = ctx.action === "blocked" ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${problems}. ${next}` : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
   const body = list.map((f, i) => {
-    const where = f.line > 0 ? ` (line ${f.line})` : "";
+    const line = f.line > 0 ? `line ${f.line}` : "";
+    const where = ctx.showFile ? ` (${f.file}${line ? `, ${line}` : ""})` : line ? ` (${line})` : "";
     return [
       `${i + 1}. [${SEV_LABEL[f.severity]}] ${f.ruleId}${where}: ${f.message}`,
       `   Why it matters: ${f.why}`,
@@ -5234,14 +5257,47 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   });
   return res.findings.map((f) => ({ ...f, file: mode.label }));
 }
-function effectiveCwd(command, cwd) {
+var CD_FLAGS = String.raw`(?:-[LPe@]+[ \t]+)*(?:--[ \t]+)?`;
+var CD_STRICT = new RegExp(String.raw`(?:^|&&|;|\|\|)\s*cd\s+${CD_FLAGS}("[^"]+"|'[^']+'|[^\s;&|]+)`, "g");
+var CD_LOOSE = new RegExp(String.raw`(?:(?:^|&&|;|\||\n|\(|\{)\s*(?:cd|pushd)\s+${CD_FLAGS}|\bgit\s+-C\s+)("[^"]+"|'[^']+'|[^\s;&|)}]+)`, "g");
+function cdTarget(raw) {
+  const target = raw.replace(/^["']|["']$/g, "");
+  return target === "-" || target.startsWith("~") || target.includes("$") ? void 0 : target;
+}
+function visitedDirs(command, cwd) {
+  const dirs = [cwd];
   let dir = cwd;
-  for (const m of command.matchAll(/(?:^|&&|;|\|\|)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
-    const target = m[1].replace(/^["']|["']$/g, "");
-    if (target === "-" || target.startsWith("~") || target.includes("$")) continue;
+  for (const m of command.matchAll(CD_STRICT)) {
+    const target = cdTarget(m[1]);
+    if (target === void 0) continue;
     dir = path7.resolve(dir, target);
+    dirs.push(dir);
   }
-  return dir;
+  return dirs;
+}
+function possibleDirs(command, cwd, max = 64) {
+  const targets = [...command.matchAll(CD_LOOSE)].map((m) => cdTarget(m[1])).filter((t) => t !== void 0);
+  const dirs = /* @__PURE__ */ new Set([cwd]);
+  let chain = cwd;
+  for (const target of targets) {
+    dirs.add(path7.resolve(cwd, target));
+    chain = path7.resolve(chain, target);
+    dirs.add(chain);
+  }
+  const seen = /* @__PURE__ */ new Set([cwd]);
+  for (const target of targets) {
+    for (const from of [...seen]) {
+      if (dirs.size >= max && seen.size >= max) break;
+      const next = path7.resolve(from, target);
+      seen.add(next);
+      if (dirs.size < max) dirs.add(next);
+    }
+  }
+  return [...dirs];
+}
+function effectiveCwd(command, cwd) {
+  const dirs = visitedDirs(command, cwd);
+  return dirs[dirs.length - 1];
 }
 async function analyzeCommand(command, hookCwd, config) {
   const findings = [];
@@ -5307,7 +5363,7 @@ function detectDialect(payload, hint) {
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
-  if (/^(PreToolUse|PostToolUse)$/.test(payload?.hook_event_name ?? "")) return "claude";
+  if (/^(PreToolUse|PostToolUse|PostToolUseFailure)$/.test(payload?.hook_event_name ?? "")) return "claude";
   return hint === "cursor" ? "cursor" : "claude";
 }
 function parseMaybeJson(v) {
@@ -5339,7 +5395,7 @@ function normalize(payload, dialect, root) {
   const event = payload.hook_event_name ?? "";
   const tool = payload.tool_name ?? "";
   const input = parseMaybeJson(payload.tool_input);
-  const isPost = /^(postToolUse|PostToolUse)$/.test(event);
+  const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
   if (event === "beforeShellExecution") return { kind: "shell", command: payload.command ?? "", cwd: payload.cwd || void 0 };
   if (event === "beforeMCPExecution") {
     const t2 = sqlToolName(tool);
@@ -5368,6 +5424,12 @@ function normalize(payload, dialect, root) {
     const edits = Array.isArray(input.edits) ? input.edits : [input];
     const next = applyEdits(current, edits);
     return next === void 0 ? { kind: "none" } : { kind: "write", filePath, content: next };
+  }
+  if (tool === "Bash" || tool === "Shell") {
+    if (isPost && dialect === "claude") return { kind: "postshell" };
+    if (typeof input.command === "string") {
+      return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || void 0 };
+    }
   }
   if ((normalizedTool === "bash" || normalizedTool === "shell" || normalizedTool === "exec") && !isPost && typeof input.command === "string") {
     return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || input.workdir || void 0 };
@@ -5406,7 +5468,101 @@ async function checkFile(abs, root, content) {
   const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, overrides, onlyFiles: /* @__PURE__ */ new Set([abs]) });
   return activeFindings(res.findings);
 }
-async function evaluate(action, root, payload) {
+function configFor(dir, root) {
+  const rel = path8.relative(root, dir);
+  const inside = rel === "" || !rel.startsWith("..") && !path8.isAbsolute(rel);
+  return inside ? loadConfig(dir, root) : loadConfig(root, root);
+}
+async function checkWatchedFiles(files, root) {
+  const byDir = /* @__PURE__ */ new Map();
+  for (const f of files) byDir.set(path8.dirname(f), [...byDir.get(path8.dirname(f)) ?? [], f]);
+  const out = [];
+  for (const [dir, group] of byDir) {
+    const config = configFor(dir, root);
+    const wanted = group.filter((f) => !isIgnoredPath(f, config));
+    if (wanted.length === 0) continue;
+    const sqlFiles = wanted.filter((f) => f.endsWith(".sql"));
+    const otherFiles = wanted.filter((f) => !f.endsWith(".sql"));
+    const res = await runCheck({ cwd: root, sqlFiles, otherFiles, config, onlyFiles: new Set(wanted) });
+    out.push(...activeFindings(res.findings));
+  }
+  return out;
+}
+function stateDir() {
+  if (process.env.SUPABASE_GUARDRAILS_STATE_DIR) return process.env.SUPABASE_GUARDRAILS_STATE_DIR;
+  const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  return path8.join(os.tmpdir(), `supabase-guardrails-hooks${uid}`);
+}
+function ensureStateDir() {
+  const dir = stateDir();
+  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!process.env.SUPABASE_GUARDRAILS_STATE_DIR && typeof process.getuid === "function") {
+    const st = fs7.lstatSync(dir);
+    if (!st.isDirectory() || st.uid !== process.getuid()) throw new Error(`${dir} is not owned by the current user`);
+    if (st.mode & 63) fs7.chmodSync(dir, 448);
+  }
+  return dir;
+}
+var MAX_HASHED_BYTES = 512 * 1024;
+function findingKey(f) {
+  return `${f.ruleId}\0${f.message}`;
+}
+function watchedFiles(dirs, migrationsOnly = false) {
+  const out = {};
+  for (const dir of dirs) {
+    let names = [];
+    try {
+      names = fs7.readdirSync(dir);
+    } catch {
+    }
+    const envs = migrationsOnly ? [] : names.filter((n) => isEnvFile(n)).map((n) => path8.join(dir, n));
+    const files = [...envs, ...migrationFiles(dir)];
+    for (const f of files) {
+      try {
+        const st = fs7.statSync(f);
+        if (!st.isFile()) continue;
+        const sha1 = st.size <= MAX_HASHED_BYTES ? (0, import_node_crypto2.createHash)("sha1").update(fs7.readFileSync(f)).digest("hex") : "";
+        out[f] = [st.mtimeMs, st.size, sha1];
+      } catch {
+      }
+    }
+  }
+  return out;
+}
+function snapshotPath(toolUseId) {
+  return path8.join(stateDir(), (0, import_node_crypto2.createHash)("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
+}
+async function saveShellSnapshot(payload, root, cwd, command) {
+  if (!payload.tool_use_id) return;
+  try {
+    const dirs = /* @__PURE__ */ new Set([path8.resolve(root), ...nestedSupabaseRoots(root)]);
+    for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
+      dirs.add(start);
+      const sb = findSupabaseRoot(start, root);
+      if (sb) dirs.add(sb);
+    }
+    const files = watchedFiles([...dirs]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity, path8.dirname(path8.resolve(root, f.file))]);
+    const snapshot = { root, dirs: [...dirs], files, known };
+    ensureStateDir();
+    fs7.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
+  } catch (err) {
+    process.stderr.write(`supabase-guardrails: could not record files before the command: ${err?.message ?? String(err)}
+`);
+  }
+}
+function takeShellSnapshot(payload) {
+  if (!payload.tool_use_id) return void 0;
+  const file = snapshotPath(payload.tool_use_id);
+  try {
+    const snapshot = JSON.parse(fs7.readFileSync(file, "utf8"));
+    fs7.rmSync(file, { force: true });
+    return snapshot;
+  } catch {
+    return void 0;
+  }
+}
+async function evaluate(action, root, payload, dialect) {
   switch (action.kind) {
     case "write": {
       const abs = path8.resolve(root, action.filePath);
@@ -5452,10 +5608,53 @@ async function evaluate(action, root, payload) {
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: targets.join(", "), what: "write" };
     }
     case "shell": {
-      const cwd = action.cwd && path8.isAbsolute(action.cwd) ? action.cwd : root;
-      const config = loadConfig(cwd, root);
+      const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path8.isAbsolute(d)) ?? root;
+      const config = configFor(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
+      if (dialect === "claude" && verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
+        await saveShellSnapshot(payload, root, cwd, action.command);
+      }
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
+    }
+    case "postshell": {
+      const before = takeShellSnapshot(payload);
+      if (!before) return void 0;
+      const created = nestedSupabaseRoots(before.root).filter((d) => !before.dirs.includes(d));
+      const after = { ...watchedFiles(created, true), ...watchedFiles(before.dirs) };
+      const changed = [.../* @__PURE__ */ new Set([...Object.keys(before.files), ...Object.keys(after)])].filter((f) => {
+        const was = before.files[f];
+        const now2 = after[f];
+        return !was || !now2 || was[0] !== now2[0] || was[1] !== now2[1] || was[2] !== now2[2];
+      });
+      if (changed.length === 0) return void 0;
+      const touched = new Set(changed.map((f) => path8.dirname(f)));
+      const recheck = Object.keys(after).filter((f) => touched.has(path8.dirname(f)));
+      const now = await checkWatchedFiles(recheck, before.root);
+      const rank = (sev) => sev ? SEVERITY_RANK[sev] : SEVERITY_RANK.high;
+      const known = before.known ?? [];
+      const knownPrints = new Map(known.map((k) => [k[0], k[2]]));
+      const nowPrints = new Set(now.map((f) => f.fingerprint));
+      const gone = /* @__PURE__ */ new Map();
+      for (const [print, key2, sev, dir] of known) {
+        if (nowPrints.has(print) || !touched.has(dir)) continue;
+        gone.set(key2, [...gone.get(key2) ?? [], rank(sev)]);
+      }
+      const fresh = [];
+      const bySeverity = [...now].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+      for (const f of bySeverity) {
+        if (knownPrints.has(f.fingerprint)) {
+          if (SEVERITY_RANK[f.severity] > rank(knownPrints.get(f.fingerprint))) fresh.push(f);
+          continue;
+        }
+        const ranks = gone.get(findingKey(f)) ?? [];
+        ranks.sort((a, b) => a - b);
+        const i = ranks.findIndex((r) => r >= SEVERITY_RANK[f.severity]);
+        if (i >= 0) ranks.splice(i, 1);
+        else fresh.push(f);
+      }
+      const findings = fresh.filter((f) => f.severity !== "low");
+      const files = [...new Set(findings.map((f) => f.file))];
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
       const config = loadConfig(root);
@@ -5493,10 +5692,10 @@ var DEDUPE_WINDOW_MS = 12e4;
 function claimOnce(payload, phase) {
   const id = payload.tool_use_id;
   if (!id) return true;
-  const dir = process.env.SUPABASE_GUARDRAILS_STATE_DIR || path8.join(os.tmpdir(), "supabase-guardrails-hooks");
+  const dir = stateDir();
   const lock = path8.join(dir, (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
-    fs7.mkdirSync(dir, { recursive: true });
+    ensureStateDir();
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 36e5;
       for (const f of fs7.readdirSync(dir)) {
@@ -5527,9 +5726,10 @@ function render(dialect, event, outcome) {
   }
   if (outcome.phase === "post") {
     const hasHigh = outcome.findings.some((f) => f.severity === "high");
-    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write" });
+    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
-    const out = { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: msg } };
+    const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
+    const out = { hookSpecificOutput: { hookEventName, additionalContext: msg } };
     if (hasHigh) Object.assign(out, { decision: "block", reason: msg });
     return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
   }
@@ -5608,7 +5808,7 @@ async function runHook(stdin, opts = {}) {
     if (action.kind === "none" || !claimOnce(payload, phase)) {
       return render(dialect, event, void 0);
     }
-    const outcome = await evaluate(action, root, payload);
+    const outcome = await evaluate(action, root, payload, dialect);
     const result = render(dialect, event, outcome);
     log(opts.logFile, {
       dialect,
@@ -5676,7 +5876,10 @@ function claudeHooksConfig(launcher) {
   return {
     hooks: {
       PreToolUse: [entry("Write|Edit|MultiEdit|Bash|mcp__.*(execute_sql|apply_migration)")],
-      PostToolUse: [entry("Write|Edit|MultiEdit")]
+      // Bash: a command can rewrite a migration or env file (sed -i, python); those are re-checked afterwards.
+      PostToolUse: [entry("Write|Edit|MultiEdit|Bash")],
+      // A command that exits non-zero fires this event instead of PostToolUse.
+      PostToolUseFailure: [entry("Bash")]
     }
   };
 }
@@ -5711,6 +5914,7 @@ function mergeCursorHooks(file, launcher) {
   if (changed) writeJson(file, current);
   return changed;
 }
+var OLD_CLAUDE_MATCHERS = { PostToolUse: ["Write|Edit|MultiEdit"] };
 function mergeClaudeHooks(file, launcher) {
   const current = readJson(file);
   const wanted = claudeHooksConfig(launcher);
@@ -5718,8 +5922,21 @@ function mergeClaudeHooks(file, launcher) {
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const present = list.some((m) => (m.hooks ?? []).some((h) => String(h.command ?? "").includes("supabase-guardrails")));
-    if (present) continue;
+    const isOurs = (h) => String(h.command ?? "").includes("supabase-guardrails");
+    const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
+    if (ours.length > 0) {
+      for (const m of ours) {
+        if (!OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) continue;
+        if (m.hooks.every(isOurs)) {
+          m.matcher = entries[0].matcher;
+        } else {
+          list.push({ ...entries[0], hooks: m.hooks.filter(isOurs) });
+          m.hooks = m.hooks.filter((h) => !isOurs(h));
+        }
+        changed = true;
+      }
+      continue;
+    }
     list.push(...entries);
     changed = true;
   }

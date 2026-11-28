@@ -1,8 +1,10 @@
+import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runHook } from "../src/hooks";
+import { effectiveCwd, possibleDirs } from "../src/shell";
 import { FIXTURES } from "./helpers";
 
 const INIT_SQL = `create table public.todos (
@@ -428,6 +430,379 @@ describe("Devin cloud hooks", () => {
     const out = JSON.parse(r.stdout);
     expect(out.decision).toBe("block");
     expect(out.hookSpecificOutput.additionalContext).toContain("rls_disabled_in_public");
+  });
+});
+
+describe("Claude Code hooks: files changed by a Bash command", () => {
+  /** Runs PreToolUse(Bash), lets `change` stand in for the command, then returns the PostToolUse(Bash) output. */
+  async function bashThenPost(command: string, change: () => void): Promise<any> {
+    const id = `toolu_bash_${++toolUseCounter}`;
+    const payload = (event: string) =>
+      JSON.stringify({ session_id: "s1", cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command }, tool_use_id: id });
+    expect((await runHook(payload("PreToolUse"))).stdout).toBe("");
+    change();
+    const r = await runHook(payload("PostToolUse"));
+    return r.stdout ? JSON.parse(r.stdout) : undefined;
+  }
+  const migration = (name: string) => path.join(project, "supabase", "migrations", name);
+
+  it("blocks after sed -i turns RLS off in a migration", async () => {
+    const command = "sed -i.bak 's/enable row level security/disable row level security/' supabase/migrations/20240101000000_init.sql";
+    const out = await bashThenPost(command, () => execSync(command, { cwd: project }));
+    expect(fs.readFileSync(migration("20240101000000_init.sql"), "utf8")).toContain("disable row level security");
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("rls_disabled_in_public");
+    expect(out.reason).toContain("supabase/migrations/20240101000000_init.sql");
+    expect(out.reason).toContain("alter table public.todos enable row level security;");
+    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUse", additionalContext: out.reason });
+  });
+
+  it("blocks when a script creates a migration without RLS", async () => {
+    const out = await bashThenPost("python3 gen_migration.py", () => fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("20240102000000_messages.sql");
+  });
+
+  it("blocks when a command puts the service_role key in a public variable in .env", async () => {
+    const env = fs.readFileSync(path.join(FIXTURES, "bad", ".env.local"), "utf8");
+    const serviceLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY"))!.replace(/ #.*/, "");
+    fs.writeFileSync(path.join(project, ".env.local"), "NEXT_PUBLIC_SUPABASE_URL=https://abc.supabase.co\n");
+    const out = await bashThenPost("python3 set_env.py", () => fs.appendFileSync(path.join(project, ".env.local"), `${serviceLine}\n`));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("service_role_key_exposed");
+    expect(out.reason).toContain(".env.local");
+  });
+
+  it("adds medium findings as context without blocking", async () => {
+    const out = await bashThenPost("node backfill.js", () =>
+      fs.writeFileSync(migration("20240102000000_backfill.sql"), "update public.todos set task = trim(task);\n"),
+    );
+    expect(out.decision).toBeUndefined();
+    expect(out.hookSpecificOutput.additionalContext).toContain("update_without_where");
+  });
+
+  it("only re-checks files the command changed", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    expect(await bashThenPost("npm test", () => undefined)).toBeUndefined();
+    const out = await bashThenPost("echo >> x", () => fs.appendFileSync(migration("20240101000000_init.sql"), "-- note\n"));
+    expect(out).toBeUndefined();
+  });
+
+  it("says nothing when the changed file is safe", async () => {
+    expect(await bashThenPost("python3 gen.py", () => fs.writeFileSync(migration("20240102000000_messages.sql"), FIXED))).toBeUndefined();
+  });
+
+  it("finds migrations in a subfolder the command cd'd into", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(app, "supabase"));
+    const out = await bashThenPost("cd apps/web && python3 gen.py", () =>
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE),
+    );
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/web/supabase/migrations/20240102000000_messages.sql");
+  });
+
+  const ORDERS = "create table public.orders (id bigint primary key, user_id uuid);\n";
+  const ORDERS_POLICY = `create policy "own orders" on public.orders for select to authenticated using ((select auth.uid()) = user_id);\n`;
+
+  it("reports a table that lost RLS, even though the finding is in a migration the command did not touch", async () => {
+    fs.writeFileSync(migration("20240102000000_orders.sql"), ORDERS);
+    fs.writeFileSync(migration("20240103000000_orders_rls.sql"), `alter table public.orders enable row level security;\n${ORDERS_POLICY}`);
+    const out = await bashThenPost("python3 rewrite.py", () => fs.writeFileSync(migration("20240103000000_orders_rls.sql"), ORDERS_POLICY));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("public.orders");
+    expect(out.reason).toContain("supabase/migrations/20240102000000_orders.sql");
+  });
+
+  it("reports a table that lost RLS because the migration that enabled it was deleted", async () => {
+    fs.writeFileSync(migration("20240102000000_orders.sql"), ORDERS);
+    fs.writeFileSync(migration("20240103000000_orders_rls.sql"), `alter table public.orders enable row level security;\n${ORDERS_POLICY}`);
+    const out = await bashThenPost("python3 cleanup.py", () => fs.rmSync(migration("20240103000000_orders_rls.sql")));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("public.orders");
+  });
+
+  it("does not bring up a problem that was already in the file the command edited", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("python3 annotate.py", () => fs.appendFileSync(migration("20240101500000_old.sql"), "-- reviewed\n"));
+    expect(out).toBeUndefined();
+  });
+
+  it("resolves a relative cd from the shell's current directory, not from the project root", async () => {
+    const apps = path.join(project, "apps");
+    const app = path.join(apps, "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(app, "supabase"));
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: apps, hook_event_name: event, tool_name: "Bash", tool_input: { command: "cd web && python3 gen.py" }, tool_use_id: "toolu_bash_cwd" });
+    await runHook(payload("PreToolUse"));
+    fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
+    expect(JSON.parse((await runHook(payload("PostToolUse"))).stdout).decision).toBe("block");
+  });
+
+  it("watches a folder the command entered and left again", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(app, "supabase"));
+    const out = await bashThenPost("cd apps/web && python3 gen.py && cd ../..", () =>
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE),
+    );
+    expect(out.decision).toBe("block");
+  });
+
+  it("checks the first migration of an app that had no supabase folder before the command", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    const out = await bashThenPost("cd apps/web && python3 setup.py", () => {
+      fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
+    });
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/web/supabase/migrations/20240102000000_messages.sql");
+  });
+
+  it("watches a nested supabase folder when the command names the file by path and never enters the folder", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.renameSync(path.join(project, "supabase"), path.join(app, "supabase"));
+    const file = path.join(app, "supabase", "migrations", "20240101000000_init.sql");
+    const out = await bashThenPost("python3 rewrite.py apps/web", () =>
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("enable row level security", "disable row level security")),
+    );
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/web/supabase/migrations/20240101000000_init.sql");
+  });
+
+  it.each([
+    ["on its own line", "set -e\ncd apps/web\npython3 setup.py"],
+    ["in a subshell", "(cd apps/web && python3 setup.py)"],
+    ["with pushd", "pushd apps/web && python3 setup.py && popd"],
+    ["with git -C", "git -C apps/web pull"],
+  ])("follows a directory change %s", async (_name, command) => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    const out = await bashThenPost(command, () => {
+      fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
+    });
+    expect(out.decision).toBe("block");
+  });
+
+  it("reports a known finding again when the command raised its severity", async () => {
+    const view = "create view public.all_orders as select * from public.orders;\n";
+    fs.writeFileSync(migration("20240102000000_orders.sql"), `${ORDERS}${view}`);
+    const rls = `alter table public.orders enable row level security;\n${ORDERS_POLICY}`;
+    const out = await bashThenPost("python3 add_rls.py", () => fs.writeFileSync(migration("20240103000000_orders_rls.sql"), rls));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("security_definer_view");
+    expect(out.reason).toContain("bypasses those policies");
+  });
+
+  it("stays quiet about a known high finding that the command did not make worse", async () => {
+    const view = "create view public.all_orders as select * from public.orders;\n";
+    const rls = `alter table public.orders enable row level security;\n${ORDERS_POLICY}`;
+    fs.writeFileSync(migration("20240102000000_orders.sql"), `${ORDERS}${view}`);
+    fs.writeFileSync(migration("20240103000000_orders_rls.sql"), rls);
+    fs.writeFileSync(migration("20240104000000_more.sql"), "-- placeholder\n");
+    const out = await bashThenPost("python3 annotate.py", () => fs.appendFileSync(migration("20240104000000_more.sql"), "-- note\n"));
+    expect(out).toBeUndefined();
+  });
+
+  it("finds a nested supabase folder that the command created without entering it", async () => {
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    const out = await bashThenPost("python3 setup.py apps/web", () => {
+      fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true });
+      fs.writeFileSync(path.join(app, "supabase", "migrations", "20240102000000_messages.sql"), VULNERABLE);
+    });
+    expect(out.decision).toBe("block");
+  });
+
+  it("does not let a known problem in another project hide the same problem copied into this one", async () => {
+    const legacy = "create table public.legacy (id int);\n";
+    for (const name of ["a", "b"]) fs.mkdirSync(path.join(project, "apps", name, "supabase", "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(project, "apps", "a", "supabase", "migrations", "20240101000000_legacy.sql"), legacy);
+    const copy = path.join(project, "apps", "b", "supabase", "migrations", "20240101000000_legacy.sql");
+    const out = await bashThenPost("cp apps/a/supabase/migrations/*.sql apps/b/supabase/migrations/", () => fs.writeFileSync(copy, legacy));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("apps/b/supabase/migrations/20240101000000_legacy.sql");
+  });
+
+  it("reports a renamed migration whose known problem became more severe in the same command", async () => {
+    const config = path.join(project, "supabase-guardrails.json");
+    fs.writeFileSync(config, JSON.stringify({ rules: { rls_disabled_in_public: "medium" } }));
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("python3 reorganize.py", () => {
+      fs.renameSync(migration("20240101500000_old.sql"), migration("20240101500001_old.sql"));
+      fs.writeFileSync(config, "{}");
+    });
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("public.legacy");
+  });
+
+  it("resolves a cd after a subshell from the starting directory as well", () => {
+    const dirs = possibleDirs("(cd apps/a && pwd); cd apps/b && python3 setup.py", "/repo");
+    expect(dirs).toContain("/repo/apps/a");
+    expect(dirs).toContain("/repo/apps/b");
+    expect(possibleDirs("git -C apps/a pull && cd apps/b", "/repo")).toContain("/repo/apps/b");
+    expect(possibleDirs("cd ../workspace; (cd tools && pwd); cd app", "/repo")).toContain("/workspace/app");
+    expect(possibleDirs(Array(20).fill("cd a").join(" && "), "/repo").length).toBeLessThanOrEqual(64);
+  });
+
+  it("reads the target of cd with flags or the end-of-options marker", () => {
+    expect(possibleDirs("cd -- /workspace/app && python3 gen.py", "/repo")).toContain("/workspace/app");
+    expect(possibleDirs("cd -P apps/web && python3 gen.py", "/repo")).toContain("/repo/apps/web");
+    expect(possibleDirs("cd -- /workspace/app", "/repo")).not.toContain("/repo/--");
+    // `cd -P` alone goes home; the cd on the next line is a separate command.
+    expect(possibleDirs("cd -P\ncd /workspace/sibling\npython3 gen.py", "/repo")).toContain("/workspace/sibling");
+    // The same parsing decides which project `supabase db push` is checked against.
+    expect(effectiveCwd("cd -- apps/web && supabase db push", "/repo")).toBe("/repo/apps/web");
+  });
+
+  it("always watches a directory named in the command, however many subshells came before it", () => {
+    const subshells = ["a", "b", "c", "d", "e", "f", "g", "h"].map((n) => `(cd apps/${n} && npm test)`).join("; ");
+    expect(possibleDirs(`${subshells}; cd apps/web && python3 setup.py`, "/repo")).toContain("/repo/apps/web");
+  });
+
+  it("keeps both matches when two renamed findings with the same message differ in severity", async () => {
+    const legacy = "create table public.legacy (id int);\n";
+    const dir = (name: string) => path.join(project, "apps", name, "supabase", "migrations");
+    for (const name of ["a", "b"]) {
+      fs.mkdirSync(dir(name), { recursive: true });
+      fs.writeFileSync(path.join(dir(name), "20240101000000_legacy.sql"), legacy);
+    }
+    // apps/a rates the finding high (default); apps/b rates it medium.
+    fs.writeFileSync(path.join(project, "apps", "b", "supabase-guardrails.json"), JSON.stringify({ rules: { rls_disabled_in_public: "medium" } }));
+    const out = await bashThenPost("python3 renumber.py", () => {
+      for (const name of ["b", "a"]) fs.renameSync(path.join(dir(name), "20240101000000_legacy.sql"), path.join(dir(name), "20240101000001_legacy.sql"));
+    });
+    expect(out).toBeUndefined();
+  });
+
+  it("does not report an env file that was already next to a supabase folder the command created", async () => {
+    const env = fs.readFileSync(path.join(FIXTURES, "bad", ".env.local"), "utf8");
+    const serviceLine = env.split("\n").find((l) => l.startsWith("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY"))!.replace(/ #.*/, "");
+    const app = path.join(project, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    fs.writeFileSync(path.join(app, ".env.local"), `${serviceLine}\n`);
+    const out = await bashThenPost("mkdir -p apps/web/supabase/migrations", () => fs.mkdirSync(path.join(app, "supabase", "migrations"), { recursive: true }));
+    expect(out).toBeUndefined();
+  });
+
+  it("does not report old problems as new when a migration is renamed", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("git mv a b", () => fs.renameSync(migration("20240101500000_old.sql"), migration("20240101500001_old.sql")));
+    expect(out).toBeUndefined();
+  });
+
+  it("still reports a new problem added to a file while it is renamed", async () => {
+    fs.writeFileSync(migration("20240101500000_old.sql"), "create table public.legacy (id int);\n");
+    const out = await bashThenPost("python3 rename_and_edit.py", () => {
+      fs.rmSync(migration("20240101500000_old.sql"));
+      fs.writeFileSync(migration("20240101500001_old.sql"), `create table public.legacy (id int);\n${VULNERABLE}`);
+    });
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("public.messages");
+    expect(out.reason).not.toContain("public.legacy");
+  });
+
+  it("notices a rewrite that keeps the size and the modification time", async () => {
+    const file = migration("20240101000000_init.sql");
+    // A whole-second timestamp, so restoring it gives exactly the same mtime on every filesystem.
+    const stamp = new Date(1_700_000_000_000);
+    fs.utimesSync(file, stamp, stamp);
+    const st = fs.statSync(file);
+    const out = await bashThenPost("cp -p backup.sql supabase/migrations/20240101000000_init.sql", () => {
+      const text = fs.readFileSync(file, "utf8").replace("enable row level security", "disable row level security").replace("  id bigint", " id bigint");
+      fs.writeFileSync(file, text);
+      fs.utimesSync(file, stamp, stamp);
+      expect(fs.statSync(file).size).toBe(st.size);
+      expect(fs.statSync(file).mtimeMs).toBe(st.mtimeMs);
+    });
+    expect(out.decision).toBe("block");
+  });
+
+  it("uses the project's config when the shell is in a directory outside the project", async () => {
+    fs.writeFileSync(path.join(project, "supabase-guardrails.json"), JSON.stringify({ failOn: "medium" }));
+    const payload = JSON.stringify({
+      cwd: path.dirname(project),
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command: `rm ${project}/supabase/migrations/20240101000000_init.sql` },
+      tool_use_id: "toolu_bash_outside",
+    });
+    // With the default config this medium finding would only ask.
+    expect(JSON.parse((await runHook(payload)).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it("records nothing for Cursor shell calls, which have no post-command check", async () => {
+    await runHook(cursorShell("python3 gen.py"));
+    const state = path.join(project, ".state");
+    const left = fs.readdirSync(state).map((f) => fs.readFileSync(path.join(state, f), "utf8"));
+    expect(left.every((text) => text === "")).toBe(true);
+  });
+
+  it("re-checks after a command that exits non-zero (PostToolUseFailure)", async () => {
+    const id = "toolu_bash_failed";
+    const command = "sed -i.bak 's/enable row level security/disable row level security/' supabase/migrations/20240101000000_init.sql && false";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command }, tool_use_id: id, error: "Exit code 1" });
+    expect((await runHook(payload("PreToolUse"))).stdout).toBe("");
+    expect(() => execSync(command, { cwd: project, stdio: "ignore" })).toThrow();
+    const out = JSON.parse((await runHook(payload("PostToolUseFailure"))).stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("rls_disabled_in_public");
+    expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUseFailure", additionalContext: out.reason });
+  });
+
+  it("says nothing after a failed command that changed no watched file", async () => {
+    const id = "toolu_bash_failed_clean";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id: id });
+    await runHook(payload("PreToolUse"));
+    expect((await runHook(payload("PostToolUseFailure"))).stdout).toBe("");
+  });
+
+  it("still re-checks when PreToolUse answered ask and the user let the command run", async () => {
+    const id = "toolu_bash_ask";
+    const command = "rm supabase/migrations/20240101000000_init.sql && python3 gen.py";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command }, tool_use_id: id });
+    const pre = JSON.parse((await runHook(payload("PreToolUse"))).stdout);
+    expect(pre.hookSpecificOutput.permissionDecision).toBe("ask");
+    fs.rmSync(migration("20240101000000_init.sql"));
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    const out = JSON.parse((await runHook(payload("PostToolUse"))).stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("20240102000000_messages.sql");
+  });
+
+  it("keeps no snapshot for a command that PreToolUse denied", async () => {
+    const id = "toolu_bash_denied";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "supabase db reset --linked" }, tool_use_id: id });
+    expect(JSON.parse((await runHook(payload("PreToolUse"))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    expect((await runHook(payload("PostToolUse"))).stdout).toBe("");
+  });
+
+  it("does nothing without a snapshot from PreToolUse", async () => {
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    const r = await runHook(claude("PostToolUse", "Bash", { command: "python3 gen.py" }));
+    expect(r.stdout).toBe("");
+  });
+
+  it("uses each snapshot once and removes it", async () => {
+    const id = "toolu_bash_once";
+    const payload = (event: string) =>
+      JSON.stringify({ cwd: project, hook_event_name: event, tool_name: "Bash", tool_input: { command: "python3 gen.py" }, tool_use_id: id });
+    await runHook(payload("PreToolUse"));
+    fs.writeFileSync(migration("20240102000000_messages.sql"), VULNERABLE);
+    expect(JSON.parse((await runHook(payload("PostToolUse"))).stdout).decision).toBe("block");
+    expect((await runHook(payload("PostToolUse"))).stdout).toBe("");
+    const left = fs.readdirSync(path.join(project, ".state")).map((f) => fs.readFileSync(path.join(project, ".state", f), "utf8"));
+    expect(left.every((text) => text === "")).toBe(true);
   });
 });
 

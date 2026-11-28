@@ -50,7 +50,10 @@ export function claudeHooksConfig(launcher: string): any {
   return {
     hooks: {
       PreToolUse: [entry("Write|Edit|MultiEdit|Bash|mcp__.*(execute_sql|apply_migration)")],
-      PostToolUse: [entry("Write|Edit|MultiEdit")],
+      // Bash: a command can rewrite a migration or env file (sed -i, python); those are re-checked afterwards.
+      PostToolUse: [entry("Write|Edit|MultiEdit|Bash")],
+      // A command that exits non-zero fires this event instead of PostToolUse.
+      PostToolUseFailure: [entry("Bash")],
     },
   };
 }
@@ -94,6 +97,9 @@ function mergeCursorHooks(file: string, launcher: string): boolean {
   return changed;
 }
 
+/** Default matchers from earlier releases, by event. */
+const OLD_CLAUDE_MATCHERS: Record<string, string[]> = { PostToolUse: ["Write|Edit|MultiEdit"] };
+
 function mergeClaudeHooks(file: string, launcher: string): boolean {
   const current = readJson(file);
   const wanted = claudeHooksConfig(launcher);
@@ -101,8 +107,24 @@ function mergeClaudeHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    const present = list.some((m) => (m.hooks ?? []).some((h: any) => String(h.command ?? "").includes("supabase-guardrails")));
-    if (present) continue;
+    const isOurs = (h: any): boolean => String(h.command ?? "").includes("supabase-guardrails");
+    const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
+    if (ours.length > 0) {
+      // Entries written by an older version get the new default matcher; edited matchers are kept.
+      for (const m of ours) {
+        if (!OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) continue;
+        if (m.hooks.every(isOurs)) {
+          m.matcher = entries[0].matcher;
+        } else {
+          // The group also holds the user's own hooks, which must keep running for edits only.
+          // Our hook moves to its own group with the new matcher.
+          list.push({ ...entries[0], hooks: m.hooks.filter(isOurs) });
+          m.hooks = m.hooks.filter((h: any) => !isOurs(h));
+        }
+        changed = true;
+      }
+      continue;
+    }
     list.push(...entries);
     changed = true;
   }
