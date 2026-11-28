@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { claudeHooksConfig, cursorHooksConfig } from "../src/init";
+import { claudeHooksConfig, cursorHooksConfig, devinHooksConfig } from "../src/init";
 import { FIXTURES } from "./helpers";
 
 const ROOT = path.join(__dirname, "..");
@@ -25,6 +25,15 @@ describe("plugin packaging", () => {
     expect(m.version).toBe(json("package.json").version);
     expect(fs.existsSync(path.join(ROOT, m.hooks))).toBe(true);
     expect(fs.existsSync(path.join(ROOT, m.commands))).toBe(true);
+    expect(fs.existsSync(path.join(ROOT, "skills/supabase-db-safety/SKILL.md"))).toBe(true);
+  });
+
+  it("Devin manifest and root hooks point at files that exist", () => {
+    const m = json(".devin-plugin/plugin.json");
+    expect(m.name).toBe("supabase-guardrails");
+    expect(m.version).toBe(json("package.json").version);
+    expect(json("hooks.json")).toEqual(devinHooksConfig('node "${PLUGIN_ROOT}/dist/cli.cjs"'));
+    expect(fs.existsSync(path.join(ROOT, "dist/cli.cjs"))).toBe(true);
     expect(fs.existsSync(path.join(ROOT, "skills/supabase-db-safety/SKILL.md"))).toBe(true);
   });
 
@@ -63,6 +72,26 @@ describe("plugin packaging", () => {
     const command = json("hooks/cursor-hooks.json").hooks.preToolUse[0].command as string;
     const r = spawnSync("sh", ["-c", command], { cwd: ROOT, input: JSON.stringify(payload), encoding: "utf8" });
     expect(JSON.parse(r.stdout).permission).toBe("deny");
+  });
+
+  it("the Devin plugin hook command works with PLUGIN_ROOT and a lowercase payload", () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), "sbg-plugin-"));
+    fs.cpSync(path.join(FIXTURES, "good"), project, { recursive: true });
+    const payload = {
+      hook_event_name: "PreToolUse",
+      session_id: "devin-session",
+      prompt_id: "prompt",
+      tool_name: "write",
+      tool_input: { file_path: path.join(project, "supabase/migrations/20240301000000_x.sql"), content: "create table public.x (id int);" },
+    };
+    const command = json("hooks.json").PreToolUse[0].hooks[0].command as string;
+    const r = spawnSync("sh", ["-c", command], {
+      cwd: project,
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { ...process.env, PLUGIN_ROOT: ROOT },
+    });
+    expect(JSON.parse(r.stdout).decision).toBe("block");
   });
 
   it("the Claude plugin hook command works with CLAUDE_PLUGIN_ROOT", () => {

@@ -19,11 +19,11 @@ Usage:
       --min-severity high|medium|low      Hide findings below this severity in text output
       --no-baseline                       Report findings that are in the baseline too
   supabase-guardrails baseline [paths...] Record current findings so only new ones are reported
-  supabase-guardrails init [--cursor] [--claude] [--rules] [--ci]
+  supabase-guardrails init [--cursor] [--claude] [--devin] [--rules] [--ci]
                                           Add agent hooks, agent rules and a CI workflow to this project
   supabase-guardrails explain <rule>      Explain a rule for beginners
   supabase-guardrails rules               List all rules
-  supabase-guardrails hook [cursor|claude] [--log file]
+  supabase-guardrails hook [cursor|claude|devin] [--log file]
                                           Run as an agent hook (reads the hook JSON on stdin)
 
 Inline ignore (needs a reason):  -- guardrails-ignore drop_table: replaced by orders_v2, data migrated

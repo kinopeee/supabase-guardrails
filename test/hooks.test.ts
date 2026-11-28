@@ -312,6 +312,66 @@ describe("Claude Code hooks", () => {
   });
 });
 
+describe("Devin cloud hooks", () => {
+  function devin(tool: string, input: Record<string, unknown>, event: "PreToolUse" | "PostToolUse" = "PreToolUse"): string {
+    return JSON.stringify({
+      hook_event_name: event,
+      tool_name: tool,
+      tool_input: input,
+      tool_use_id: `devin-${++toolUseCounter}`,
+      session_id: "devin-session",
+      prompt_id: "prompt",
+    });
+  }
+
+  it("denies a lowercase write payload with no cwd field", async () => {
+    delete process.env.CLAUDE_PROJECT_DIR;
+    const r = await runHook(devin("write", { file_path: path.join(project, "supabase/migrations/20240102000000_m.sql"), content: VULNERABLE }), { hint: "devin" });
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("rls_disabled_in_public");
+  });
+
+  it("applies a lowercase edit payload", async () => {
+    const file = path.join(project, "supabase/migrations/20240101000000_init.sql");
+    const r = await runHook(
+      devin("edit", {
+        file_path: file,
+        old_string: "alter table public.todos enable row level security;",
+        new_string: "alter table public.todos disable row level security;",
+      }),
+      { hint: "devin" },
+    );
+    expect(JSON.parse(r.stdout).decision).toBe("block");
+  });
+
+  it("uses workdir for lowercase exec payloads", async () => {
+    delete process.env.CLAUDE_PROJECT_DIR;
+    const command = `cat > supabase/migrations/20240107000000_messages.sql <<'EOF'\n${VULNERABLE}EOF`;
+    const r = await runHook(devin("exec", { command, workdir: project, timeout: 10000 }), { hint: "devin" });
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("enable row level security");
+  });
+
+  it("blocks migration deletion because Devin has no ask decision", async () => {
+    const r = await runHook(devin("exec", { command: "rm supabase/migrations/20240101000000_init.sql", workdir: project }), { hint: "devin" });
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("cannot ask for confirmation");
+    expect(r.decision).toBe("ask");
+  });
+
+  it("handles a lowercase PostToolUse write payload", async () => {
+    const file = path.join(project, "supabase/migrations/20240102000000_bad.sql");
+    fs.writeFileSync(file, "alter table public.todos disable row level security;\n");
+    const r = await runHook(devin("write", { file_path: file, content: "" }, "PostToolUse"), { hint: "devin" });
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.hookSpecificOutput.additionalContext).toContain("rls_disabled_in_public");
+  });
+});
+
 describe("fail-open behavior", () => {
   it("never breaks the session on bad input (Claude)", async () => {
     const r = await runHook("{not json", { hint: "claude" });

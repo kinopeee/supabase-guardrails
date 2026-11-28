@@ -10,7 +10,7 @@ import { isCodeFile, isEnvFile } from "./secrets/scan";
 import { analyzeCommand, analyzeSqlText, decide, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
-export type Dialect = "cursor" | "claude";
+export type Dialect = "cursor" | "claude" | "devin";
 
 type Action =
   | { kind: "write"; filePath: string; content: string }
@@ -37,6 +37,7 @@ export interface HookResult {
 const CURSOR_PRE_EVENTS = new Set(["preToolUse", "beforeShellExecution", "beforeMCPExecution"]);
 
 export function detectDialect(payload: any, hint?: string): Dialect {
+  if (hint === "devin") return "devin";
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
@@ -86,7 +87,8 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   if (event === "afterFileEdit") return { kind: "none" };
 
   const filePath: string | undefined = input.file_path ?? input.path ?? input.target_file;
-  if (/^(Write|Edit|MultiEdit|StrReplace)$/.test(tool) && filePath) {
+  const normalizedTool = tool.toLowerCase();
+  if (["write", "edit", "multiedit", "multi_edit", "strreplace"].includes(normalizedTool) && filePath) {
     if (isPost) return { kind: "postwrite", filePath };
     if (typeof input.content === "string") return { kind: "write", filePath, content: input.content };
     const abs = path.resolve(root, filePath);
@@ -100,8 +102,8 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
     const next = applyEdits(current, edits);
     return next === undefined ? { kind: "none" } : { kind: "write", filePath, content: next };
   }
-  if ((tool === "Bash" || tool === "Shell") && !isPost && typeof input.command === "string") {
-    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || undefined };
+  if ((normalizedTool === "bash" || normalizedTool === "shell" || normalizedTool === "exec") && !isPost && typeof input.command === "string") {
+    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || input.workdir || undefined };
   }
   const t = sqlToolName(tool);
   if (t && !isPost && typeof input.query === "string") return { kind: "sql", tool: t, sql: input.query, migrationName: input.name };
@@ -115,7 +117,7 @@ function projectRoot(payload: any, filePath?: string): string {
     const match = roots.filter((r) => filePath.startsWith(r.endsWith(path.sep) ? r : r + path.sep)).sort((a, b) => b.length - a.length)[0];
     if (match) return match;
   }
-  return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
+  return roots[0] || process.env.DEVIN_PROJECT_DIR || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
 }
 
 function isCheckable(file: string): boolean {
@@ -149,7 +151,8 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const config = loadConfig(path.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      const tool = String(payload.tool_name ?? "").toLowerCase();
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path.relative(root, abs)), what: tool === "write" ? "write" : "edit" };
     }
     case "postwrite": {
       const abs = path.resolve(root, action.filePath);
@@ -243,6 +246,16 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
       stdout: JSON.stringify({ permission, user_message: agentMessage, agent_message: agentMessage }),
       exitCode: 0,
       decision: permission,
+    };
+  }
+  if (dialect === "devin") {
+    // Devin's documented PreToolUse output has no "ask" decision. Treat it as a block so a
+    // migration deletion cannot slip through when the prompt-confirmation semantics are absent.
+    const reason = outcome.decision === "ask" ? `${agentMessage}\n\nDevin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : agentMessage;
+    return {
+      stdout: JSON.stringify({ decision: "block", reason }),
+      exitCode: 0,
+      decision: outcome.decision,
     };
   }
   return {

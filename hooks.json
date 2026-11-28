@@ -1,0 +1,26 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^(write|edit|MultiEdit|exec|mcp__.*(execute_sql|apply_migration))$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "node \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
+          "timeout": 15
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "^(write|edit|MultiEdit)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "node \"${PLUGIN_ROOT}/dist/cli.cjs\" hook devin",
+          "timeout": 15
+        }
+      ]
+    }
+  ]
+}

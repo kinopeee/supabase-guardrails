@@ -99,6 +99,11 @@ describe("init", () => {
     expect(claude.hooks.PreToolUse).toHaveLength(1);
     expect(claude.hooks.PreToolUse[0].hooks[0].command).toContain("hook claude");
 
+    const devin = JSON.parse(fs.readFileSync(path.join(dir, ".devin", "hooks.v1.json"), "utf8"));
+    expect(devin.PreToolUse).toHaveLength(1);
+    expect(devin.PreToolUse[0].matcher).toContain("exec");
+    expect(devin.PreToolUse[0].hooks[0].command).toContain("hook devin");
+
     const agents = fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8");
     expect(agents.startsWith("# My app")).toBe(true);
     expect(agents.match(/supabase-guardrails:start/g)).toHaveLength(1);

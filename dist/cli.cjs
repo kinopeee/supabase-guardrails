@@ -5189,6 +5189,7 @@ ${list}`,
 // src/hooks.ts
 var CURSOR_PRE_EVENTS = /* @__PURE__ */ new Set(["preToolUse", "beforeShellExecution", "beforeMCPExecution"]);
 function detectDialect(payload, hint) {
+  if (hint === "devin") return "devin";
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
@@ -5232,7 +5233,8 @@ function normalize(payload, dialect, root) {
   }
   if (event === "afterFileEdit") return { kind: "none" };
   const filePath = input.file_path ?? input.path ?? input.target_file;
-  if (/^(Write|Edit|MultiEdit|StrReplace)$/.test(tool) && filePath) {
+  const normalizedTool = tool.toLowerCase();
+  if (["write", "edit", "multiedit", "multi_edit", "strreplace"].includes(normalizedTool) && filePath) {
     if (isPost) return { kind: "postwrite", filePath };
     if (typeof input.content === "string") return { kind: "write", filePath, content: input.content };
     const abs = path7.resolve(root, filePath);
@@ -5246,8 +5248,8 @@ function normalize(payload, dialect, root) {
     const next = applyEdits(current, edits);
     return next === void 0 ? { kind: "none" } : { kind: "write", filePath, content: next };
   }
-  if ((tool === "Bash" || tool === "Shell") && !isPost && typeof input.command === "string") {
-    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || void 0 };
+  if ((normalizedTool === "bash" || normalizedTool === "shell" || normalizedTool === "exec") && !isPost && typeof input.command === "string") {
+    return { kind: "shell", command: input.command, cwd: input.cwd || input.working_directory || input.workdir || void 0 };
   }
   const t = sqlToolName(tool);
   if (t && !isPost && typeof input.query === "string") return { kind: "sql", tool: t, sql: input.query, migrationName: input.name };
@@ -5260,7 +5262,7 @@ function projectRoot(payload, filePath) {
     const match = roots.filter((r) => filePath.startsWith(r.endsWith(path7.sep) ? r : r + path7.sep)).sort((a, b) => b.length - a.length)[0];
     if (match) return match;
   }
-  return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
+  return roots[0] || process.env.DEVIN_PROJECT_DIR || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
 }
 function isCheckable(file) {
   return file.endsWith(".sql") || isEnvFile(file) || isCodeFile(file);
@@ -5291,7 +5293,8 @@ async function evaluate(action, root, payload) {
       const config = loadConfig(path7.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path7.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      const tool = String(payload.tool_name ?? "").toLowerCase();
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path7.relative(root, abs)), what: tool === "write" ? "write" : "edit" };
     }
     case "postwrite": {
       const abs = path7.resolve(root, action.filePath);
@@ -5371,6 +5374,16 @@ function render(dialect, event, outcome) {
       stdout: JSON.stringify({ permission, user_message: agentMessage, agent_message: agentMessage }),
       exitCode: 0,
       decision: permission
+    };
+  }
+  if (dialect === "devin") {
+    const reason = outcome.decision === "ask" ? `${agentMessage}
+
+Devin cannot ask for confirmation from a PreToolUse hook. Stop and ask the user before retrying.` : agentMessage;
+    return {
+      stdout: JSON.stringify({ decision: "block", reason }),
+      exitCode: 0,
+      decision: outcome.decision
     };
   }
   return {
@@ -5487,9 +5500,17 @@ function claudeHooksConfig(launcher) {
   const entry = (matcher) => ({ matcher, hooks: [{ type: "command", command, timeout: 15 }] });
   return {
     hooks: {
-      PreToolUse: [entry("Write|Edit|MultiEdit|Bash|mcp__.*(execute_sql|apply_migration)")],
-      PostToolUse: [entry("Write|Edit|MultiEdit")]
+      PreToolUse: [entry("Write|write|Edit|edit|MultiEdit|Bash|exec|mcp__.*(execute_sql|apply_migration)")],
+      PostToolUse: [entry("Write|write|Edit|edit|MultiEdit")]
     }
+  };
+}
+function devinHooksConfig(launcher) {
+  const command = `${launcher} hook devin`;
+  const entry = (matcher) => ({ matcher, hooks: [{ type: "command", command, timeout: 15 }] });
+  return {
+    PreToolUse: [entry("^(write|edit|MultiEdit|exec|mcp__.*(execute_sql|apply_migration))$")],
+    PostToolUse: [entry("^(write|edit|MultiEdit)$")]
   };
 }
 function mergeCursorHooks(file, launcher) {
@@ -5522,6 +5543,20 @@ function mergeClaudeHooks(file, launcher) {
   if (changed) writeJson(file, current);
   return changed;
 }
+function mergeDevinHooks(file, launcher) {
+  const current = readJson(file);
+  const wanted = devinHooksConfig(launcher);
+  let changed = false;
+  for (const [event, entries] of Object.entries(wanted)) {
+    const list = current[event] ??= [];
+    const present = list.some((m) => (m.hooks ?? []).some((h) => String(h.command ?? "").includes("supabase-guardrails")));
+    if (present) continue;
+    list.push(...entries);
+    changed = true;
+  }
+  if (changed) writeJson(file, current);
+  return changed;
+}
 function upsertBlock(file, block) {
   const wrapped = `${START}
 ${block.trim()}
@@ -5542,7 +5577,7 @@ ${wrapped}`;
   return "updated";
 }
 function runInit(cwd, flags) {
-  const chosen = ["cursor", "claude", "rules", "ci"].filter((k) => flags[k]);
+  const chosen = ["cursor", "claude", "devin", "rules", "ci"].filter((k) => flags[k]);
   const all = chosen.length === 0;
   const want = (k) => all || chosen.includes(k);
   const launcher = hookLauncher(cwd, typeof flags["hook-command"] === "string" ? flags["hook-command"] : void 0);
@@ -5566,6 +5601,10 @@ ${rules}`);
   if (want("claude")) {
     const claudeLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
     if (mergeClaudeHooks(path8.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
+  }
+  if (want("devin")) {
+    const devinLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$DEVIN_PROJECT_DIR"/node_modules/') : launcher;
+    if (mergeDevinHooks(path8.join(cwd, ".devin", "hooks.v1.json"), devinLauncher)) done.push(".devin/hooks.v1.json (agent hooks)");
   }
   if (want("rules")) {
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {
@@ -5606,11 +5645,11 @@ Usage:
       --min-severity high|medium|low      Hide findings below this severity in text output
       --no-baseline                       Report findings that are in the baseline too
   supabase-guardrails baseline [paths...] Record current findings so only new ones are reported
-  supabase-guardrails init [--cursor] [--claude] [--rules] [--ci]
+  supabase-guardrails init [--cursor] [--claude] [--devin] [--rules] [--ci]
                                           Add agent hooks, agent rules and a CI workflow to this project
   supabase-guardrails explain <rule>      Explain a rule for beginners
   supabase-guardrails rules               List all rules
-  supabase-guardrails hook [cursor|claude] [--log file]
+  supabase-guardrails hook [cursor|claude|devin] [--log file]
                                           Run as an agent hook (reads the hook JSON on stdin)
 
 Inline ignore (needs a reason):  -- guardrails-ignore drop_table: replaced by orders_v2, data migrated

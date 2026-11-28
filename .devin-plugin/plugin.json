@@ -1,0 +1,12 @@
+{
+  "name": "supabase-guardrails",
+  "version": "0.1.0",
+  "description": "Stops AI agents from writing Supabase migrations without RLS, destructive SQL, and leaked service_role keys.",
+  "author": {
+    "name": "Kinopee"
+  },
+  "homepage": "https://github.com/kinopeee/supabase-guardrails",
+  "repository": "https://github.com/kinopeee/supabase-guardrails",
+  "license": "MIT",
+  "keywords": ["supabase", "postgres", "rls", "security", "migrations", "database", "hooks"]
+}

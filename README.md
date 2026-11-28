@@ -2,7 +2,7 @@
 
 Stop your AI coding agent from shipping a Supabase table without Row Level Security, deleting production data, or leaking the `service_role` key, and have it fix the problem itself.
 
-- **Agent hooks** (Cursor and Claude Code) check every migration, SQL command and env file **as the agent writes it**. High-severity problems are blocked with a plain-English reason and copy-paste SQL, so the agent fixes them and retries.
+- **Agent hooks** (Cursor, Claude Code and Devin) check every migration, SQL command and env file **as the agent writes it**. High-severity problems are blocked with a plain-English reason and copy-paste SQL, so the agent fixes them and retries.
 - **A CLI** checks a project in about half a second. It runs the real PostgreSQL parser and needs no database or Docker.
 - **A GitHub Action** fails pull requests on high-severity findings and annotates the lines.
 
@@ -17,18 +17,19 @@ In your project (any folder with `supabase/migrations`, or plain `.sql` files):
 ```bash
 npx supabase-guardrails check          # 1. see what's wrong today (no config needed)
 npx supabase-guardrails init           # 2. add agent hooks, agent rules and a CI workflow
-git add -A && git commit -m "Add database guardrails"   # 3. commit; restart Cursor / Claude Code
+git add -A && git commit -m "Add database guardrails"   # 3. commit; restart Cursor / Claude Code / Devin
 ```
 
 `check` needs no config: it finds `supabase/config.toml`, the exposed schemas, and which code runs in the browser on its own. `init` only adds files:
 
 - `.cursor/hooks.json`
 - `.claude/settings.json`
+- `.devin/hooks.v1.json`
 - `.cursor/rules/supabase-db-safety.mdc`
 - a section in `AGENTS.md` and `CLAUDE.md`
 - `.github/workflows/supabase-guardrails.yml`
 
-Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
+Pick a subset with `--cursor`, `--claude`, `--devin`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 
 Existing project with many findings? Run `npx supabase-guardrails baseline` once and only new problems will be reported.
 
@@ -110,14 +111,22 @@ The plugin bundles the hooks, the agent rule, a skill (`supabase-db-safety`) and
 /plugin install supabase-guardrails@supabase-guardrails
 ```
 
+### Devin plugin
+
+```bash
+devin plugins install kinopeee/supabase-guardrails
+```
+
+In Devin cloud, use **Customize → Plugins → Add plugin → From repository** and enter `kinopeee/supabase-guardrails`. The plugin's hooks use Devin's lowercase `write`/`edit`/`exec` tool names and the committed `dist/cli.cjs`, so no npm install step is needed.
+
 ### Project hooks (no plugin, works for everyone who clones the repo)
 
 ```bash
 npm i -D supabase-guardrails     # optional: makes hooks start faster than npx
-npx supabase-guardrails init     # or: init --cursor, --claude, --rules, --ci
+npx supabase-guardrails init     # or: init --cursor, --claude, --devin, --rules, --ci
 ```
 
-Committed project hooks protect every teammate and every agent session, including cloud agents, without anyone installing a plugin.
+Committed project hooks protect teammates and agents that read project hooks. Devin cloud sessions need the Devin plugin instead; a cloned repository's `.claude` or `.devin` hook configuration is not automatically active there.
 
 ### CLI
 
@@ -219,7 +228,7 @@ Several good projects tackle parts of this problem; pick what fits:
 ## Documentation
 
 - [docs/rules.md](docs/rules.md): every rule, why it matters, and bad and good examples.
-- [docs/hooks.md](docs/hooks.md): how the agent hooks work in Cursor and Claude Code, and how to debug them.
+- [docs/hooks.md](docs/hooks.md): how the agent hooks work in Cursor, Claude Code and Devin, and how to debug them.
 - [docs/ci.md](docs/ci.md): the GitHub Action, the npx usage and the Supabase advisors job.
 - [docs/verification.md](docs/verification.md): how this was tested, with the measured results.
 

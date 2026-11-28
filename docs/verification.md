@@ -107,19 +107,19 @@ This tests the "first result in under a minute" goal.
 - The first `npx supabase-guardrails check` took 428 ms, with no config:
   - 1 high: the new table;
   - 3 lows: the demo's intentionally public read policies.
-- `npx supabase-guardrails init` created all files. The generated hooks call `node node_modules/supabase-guardrails/dist/cli.cjs` directly. Claude Code's hook is prefixed with `"$CLAUDE_PROJECT_DIR"`.
+- `npx supabase-guardrails init` created all files. The generated hooks call `node node_modules/supabase-guardrails/dist/cli.cjs` directly. Claude Code's hook is prefixed with `"$CLAUDE_PROJECT_DIR"` and Devin's hook with `"$DEVIN_PROJECT_DIR"`.
 
 ## 5. Test suite
 
-`npm test` runs 117 tests, on Node 18, 20 and 22 in CI:
+`npm test` runs 124 tests, on Node 18, 20 and 22 in CI:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
   - Every rule has a fixture, except `rls_enabled_no_policy` and `env_file_not_gitignored`, which are covered by unit tests.
 - **Rule docs.** Every bad example in [rules.md](rules.md) is reported and every good example is not.
-- **Hooks.** These use real Cursor payloads ([`test/fixtures/hook-payloads/`](../test/fixtures/hook-payloads)) and Claude Code payloads in the documented format. They cover write, edit, multi-edit, shell, MCP and post-write, plus deduplication and fail-open.
+- **Hooks.** These use real Cursor payloads ([`test/fixtures/hook-payloads/`](../test/fixtures/hook-payloads)), Claude Code payloads in the documented format, and Devin cloud payloads captured from a live session. They cover write, edit, multi-edit, shell, MCP and post-write, plus deduplication and fail-open.
 - **CLI.** Exit codes, GitHub annotations and job summary, baseline (which survives line shifts), and `init` (idempotent, merges into existing files).
-- **Plugin packaging.** Both manifests point at existing files. The plugin hooks are identical to the ones `init` writes, and the bundled hook commands really deny.
+- **Plugin packaging.** The Cursor, Claude Code and Devin manifests point at existing files. The plugin hooks are identical to the ones `init` writes where the agents share a dialect, and the bundled hook commands really deny.
 - **Real-world schemas** (see above).
 
 The GitHub Action is smoke-tested in CI: it passes on the good fixture and is expected to fail on the bad one.
@@ -133,3 +133,18 @@ The GitHub Action is smoke-tested in CI: it passes on the good fixture and is ex
 - `PostToolUse` `additionalContext`.
 
 Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`. In the cloud agent session above, only the Cursor-format hooks ran: all 124 logged calls were Cursor payloads. If something differs in Claude Code, please open an issue with the payload, which `hook claude --log file` records.
+
+## Devin
+
+A Devin cloud session (Ubuntu, Node 22) was used to capture the payloads Devin sends to hooks. Devin sends Claude-style `PreToolUse`/`PostToolUse` events, but the file tools are lowercase `write` and `edit`, shell is lowercase `exec`, and shell commands use `tool_input.workdir` rather than `cwd`.
+
+The original implementation did not block those payloads because it recognized only Claude's capitalized tool names. After adding the Devin dialect, the two captured dangerous payloads were replayed through `hook devin`:
+
+| Captured action | Result | Time |
+| --- | --- | --- |
+| `write` of a migration creating a public table without RLS | `decision: "block"`, with the RLS fix in `reason` | 230 ms |
+| `exec` of `psql "$DATABASE_URL" -c "delete from public.profiles"` | `decision: "block"` | 70 ms |
+
+A separate live probe in the same cloud session confirmed that Devin enforces a hook denial. The probe used the Claude-compatible `permissionDecision: "deny"` form; the shipped Devin dialect uses Devin's documented top-level `decision: "block"` form. The exact end-to-end behavior of the `.devin-plugin` packaging in Devin cloud still needs a live plugin-install test.
+
+Devin does not document an `ask` decision for `PreToolUse` output. `hook devin` therefore blocks the small number of actions that are `ask` in Claude Code, such as deleting an existing migration, and tells the agent to stop and ask the user.
