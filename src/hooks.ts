@@ -288,7 +288,7 @@ function takeShellSnapshot(payload: any): ShellSnapshot | undefined {
 }
 
 function noticePath(sessionKey: string, root: string): string {
-  return path.join(stateDir(), createHash("sha1").update(`${sessionKey}:${root}:dynamic-sql-notice`).digest("hex"));
+  return path.join(stateDir(), `notice-${createHash("sha1").update(`${sessionKey}:${root}:dynamic-sql-notice`).digest("hex")}`);
 }
 
 function claimNotice(sessionKey: string, root: string): boolean {
@@ -309,6 +309,7 @@ function claimNotice(sessionKey: string, root: string): boolean {
 async function existingDynamicSqlNotice(root: string, excludeFile: string, config: Config, payload: any): Promise<string | undefined> {
   if (!config.notifyExistingDynamicSql) return undefined;
   const sessionKey = String(payload.session_id ?? payload.conversation_id ?? "unknown-session");
+  if (fs.existsSync(noticePath(sessionKey, root))) return undefined;
   const { sqlFiles } = discoverFiles(["."], root);
   if (sqlFiles.length === 0) return undefined;
   const excludeRel = toPosix(path.relative(root, excludeFile));
@@ -437,6 +438,7 @@ function claimOnce(payload: any, phase: string): boolean {
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 3600_000;
       for (const f of fs.readdirSync(dir)) {
+        if (f.startsWith("notice-")) continue;
         const p = path.join(dir, f);
         if (fs.statSync(p).mtimeMs < cutoff) fs.rmSync(p, { force: true });
       }

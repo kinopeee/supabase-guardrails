@@ -4125,15 +4125,21 @@ function evalFormat(args, env, evalNode2) {
       i += 2;
       continue;
     }
-    const m = fmt.slice(i).match(/^%(\d+\$)?[-+ 0-9]*([sIL])/);
+    const m = fmt.slice(i).match(/^%(\d+\$)?(-)?(?:(\*)(\d+\$)?|([1-9]\d*))?([sIL])/);
     if (!m) {
       i++;
       continue;
     }
-    const index = m[1] ? Number.parseInt(m[1], 10) : next++;
-    const arg = args[index];
+    const consume = (position) => {
+      const index = position ?? next;
+      const arg2 = args[index];
+      next = index + 1;
+      return arg2;
+    };
+    if (m[3]) consume(m[4] ? Number.parseInt(m[4], 10) : void 0);
+    const arg = consume(m[1] ? Number.parseInt(m[1], 10) : void 0);
     if (arg) {
-      if (m[2] === "s") out = combine(out, evalNode2(arg, env));
+      if (m[6] === "s") out = combine(out, evalNode2(arg, env));
     }
     i += m[0].length;
   }
@@ -4240,8 +4246,9 @@ function parseExpression(text, wholeQuery = false) {
 }
 function evalPlExpr(expr, env) {
   const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
-  const whole = (expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode) === 0;
-  const normalized = whole ? text : stripAssignment(text);
+  const parseMode = expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode;
+  const whole = parseMode === 0;
+  const normalized = parseMode === 3 ? stripAssignment(text) : text;
   const ast = parseExpression(normalized, whole);
   if (!ast) return UNKNOWN;
   if (whole) {
@@ -4397,8 +4404,9 @@ function scanHelpersInAst(ast, env, ctx, lineno) {
 function scanPlExpr(expr, env, ctx, lineno) {
   const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
   if (!text) return;
-  const whole = (expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode) === 0;
-  const normalized = whole ? text : stripAssignment(text);
+  const parseMode = expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode;
+  const whole = parseMode === 0;
+  const normalized = parseMode === 3 ? stripAssignment(text) : text;
   const ast = parseExpression(normalized, whole);
   scanHelpersInAst(ast, env, ctx, lineno);
 }
@@ -4418,8 +4426,17 @@ function processStmt(obj, inputEnv, ctx) {
   const lineno = stmt?.lineno ?? 1;
   switch (kind) {
     case "PLpgSQL_stmt_block": {
-      const inner = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
-      return inner;
+      let result = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
+      const exceptions = stmt.exceptions?.PLpgSQL_exception_block?.exc_list ?? [];
+      for (const item of exceptions) {
+        const exception = item.PLpgSQL_exception ?? item;
+        const handled = processList(exception.action ?? [], copyEnv(result.env), ctx);
+        result = {
+          env: mergeBranches(inputEnv, [result, handled]),
+          written: /* @__PURE__ */ new Set([...result.written, ...handled.written])
+        };
+      }
+      return result;
     }
     case "PLpgSQL_stmt_assign": {
       scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
@@ -4440,7 +4457,21 @@ function processStmt(obj, inputEnv, ctx) {
       scanPlExpr(stmt.query, inputEnv, ctx, lineno);
       reportDynamic(ctx, inputEnv, stmt, stmt.query, "EXECUTE");
       for (const p of stmt.params ?? []) scanPlExpr(p, inputEnv, ctx, lineno);
-      return { env: inputEnv, written: /* @__PURE__ */ new Set() };
+      if (!stmt.into || !stmt.target) return { env: inputEnv, written: /* @__PURE__ */ new Set() };
+      const env = copyEnv(inputEnv);
+      const written = /* @__PURE__ */ new Set();
+      const mark = (name, varno) => {
+        const refname = (typeof varno === "number" ? ctx.def.datums[varno]?.refname : void 0) ?? name;
+        if (!refname) return;
+        const key2 = refname.toLowerCase();
+        const typeName = inputEnv.get(key2)?.typeName ?? ctx.def.datums.find((d) => d.refname === key2)?.typeName ?? "";
+        env.set(key2, { ...isSafeType(typeName) ? SAFE : UNKNOWN, typeName });
+        written.add(key2);
+      };
+      const row = stmt.target.PLpgSQL_row ?? stmt.target.PLpgSQL_rec ?? stmt.target;
+      for (const field of row?.fields ?? []) mark(field.name, field.varno);
+      if (!row?.fields?.length) mark(row?.refname);
+      return { env, written };
     }
     case "PLpgSQL_stmt_return_query": {
       if (stmt.dynquery) {
@@ -4474,12 +4505,13 @@ function processStmt(obj, inputEnv, ctx) {
     case "PLpgSQL_stmt_case": {
       scanPlExpr(stmt.t_expr, inputEnv, ctx, lineno);
       const branches = [];
-      for (const w of stmt.when_clauses ?? []) {
-        const clause = w.PLpgSQL_when_clause ?? w;
+      for (const w of stmt.case_when_list ?? stmt.when_clauses ?? []) {
+        const clause = w.PLpgSQL_case_when ?? w.PLpgSQL_when_clause ?? w;
         scanPlExpr(clause.expr, inputEnv, ctx, clause.lineno ?? lineno);
         branches.push(processList(clause.stmts ?? [], copyEnv(inputEnv), ctx));
       }
-      if (stmt.else_body) branches.push(processList(stmt.else_body, copyEnv(inputEnv), ctx));
+      const elseBody = stmt.else_stmts ?? stmt.else_body;
+      if (elseBody) branches.push(processList(elseBody, copyEnv(inputEnv), ctx));
       else branches.push({ env: copyEnv(inputEnv), written: /* @__PURE__ */ new Set() });
       return { env: mergeBranches(inputEnv, branches), written: /* @__PURE__ */ new Set([...new Set(branches.flatMap((b) => [...b.written]))]) };
     }
@@ -4493,8 +4525,16 @@ function processStmt(obj, inputEnv, ctx) {
       scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
       scanPlExpr(stmt.query, inputEnv, ctx, lineno);
       scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
-      const body = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
-      return { env: mergeBranches(inputEnv, [body, { env: copyEnv(inputEnv), written: /* @__PURE__ */ new Set() }]), written: body.written };
+      const first = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
+      const zeroTrip = { env: copyEnv(inputEnv), written: /* @__PURE__ */ new Set() };
+      let merged = mergeBranches(inputEnv, [first, zeroTrip]);
+      let written = new Set(first.written);
+      if (first.written.size > 0) {
+        const second = processList(stmt.body ?? [], copyEnv(merged), ctx);
+        merged = mergeBranches(inputEnv, [first, second, zeroTrip]);
+        written = /* @__PURE__ */ new Set([...written, ...second.written]);
+      }
+      return { env: merged, written };
     }
     default: {
       for (const value of Object.values(stmt ?? {})) {
@@ -4522,7 +4562,7 @@ function inputParams(node) {
   return out;
 }
 function datumList(pl) {
-  return (pl?.datums ?? []).map((d) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec).filter(Boolean).map((d) => ({ refname: String(d.refname ?? "").toLowerCase(), typeName: d.datatype?.PLpgSQL_type?.typname ?? "", defaultVal: d.default_val }));
+  return (pl?.datums ?? []).map((d) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec).filter(Boolean).map((d) => ({ refname: String(d.refname ?? "").toLowerCase(), typeName: d.datatype?.PLpgSQL_type?.typname ?? "", defaultVal: d.default_val, lineno: d.lineno }));
 }
 function buildEnv(def) {
   const env = /* @__PURE__ */ new Map();
@@ -4550,6 +4590,9 @@ function analyzeOne(def, helperRegistry) {
   const findings = [];
   const env = buildEnv(def);
   const ctx = { def, findings, helperRegistry, helperReports: /* @__PURE__ */ new Set() };
+  for (const d of def.datums) {
+    if (d.defaultVal) scanPlExpr(d.defaultVal, env, ctx, d.lineno ?? 1);
+  }
   const action = def.pl?.action?.PLpgSQL_stmt_block;
   if (action) processList(action.body ?? [], env, ctx);
   return findings;
@@ -4595,7 +4638,13 @@ function analyzeDynamicSql(candidates, options) {
   if (registry.size > 0) {
     for (const def of defs) findings.push(...analyzeOne(def, registry));
   }
-  return findings;
+  const seen = /* @__PURE__ */ new Set();
+  return findings.filter((f) => {
+    const k = `${f.file}\0${f.line}\0${f.ruleId}\0${f.severity}\0${f.message}\0${f.anchor}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 }
 
 // src/sql/parser.ts
@@ -6076,7 +6125,7 @@ function takeShellSnapshot(payload) {
   }
 }
 function noticePath(sessionKey, root) {
-  return path7.join(stateDir(), (0, import_node_crypto2.createHash)("sha1").update(`${sessionKey}:${root}:dynamic-sql-notice`).digest("hex"));
+  return path7.join(stateDir(), `notice-${(0, import_node_crypto2.createHash)("sha1").update(`${sessionKey}:${root}:dynamic-sql-notice`).digest("hex")}`);
 }
 function claimNotice(sessionKey, root) {
   try {
@@ -6090,6 +6139,7 @@ function claimNotice(sessionKey, root) {
 async function existingDynamicSqlNotice(root, excludeFile, config, payload) {
   if (!config.notifyExistingDynamicSql) return void 0;
   const sessionKey = String(payload.session_id ?? payload.conversation_id ?? "unknown-session");
+  if (fs6.existsSync(noticePath(sessionKey, root))) return void 0;
   const { sqlFiles } = discoverFiles(["."], root);
   if (sqlFiles.length === 0) return void 0;
   const excludeRel = toPosix(path7.relative(root, excludeFile));
@@ -6194,6 +6244,7 @@ function claimOnce(payload, phase) {
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 36e5;
       for (const f of fs6.readdirSync(dir)) {
+        if (f.startsWith("notice-")) continue;
         const p = path7.join(dir, f);
         if (fs6.statSync(p).mtimeMs < cutoff) fs6.rmSync(p, { force: true });
       }

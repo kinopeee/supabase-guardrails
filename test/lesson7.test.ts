@@ -19,12 +19,12 @@ beforeAll(() => initParser());
 
 function dynamicFindings(rel: string): Array<{ line: number; severity: string; message: string }> {
   const file = path.join(INPUTS, rel);
-  return analyzeSql([{ path: rel, content: fs.readFileSync(file, "utf8"), kind: "migration" }], {
+  const all = analyzeSql([{ path: rel, content: fs.readFileSync(file, "utf8"), kind: "migration" }], {
     supabase: true,
     exposedSchemas: ["public"],
-  })
-    .filter((f) => f.ruleId === "dynamic_sql_injection")
-    .map((f) => ({ line: f.line, severity: f.severity, message: f.message }));
+  });
+  expect(all.filter((f) => f.ruleId === "sql_parse_error"), `${rel} should parse cleanly`).toEqual([]);
+  return all.filter((f) => f.ruleId === "dynamic_sql_injection").map((f) => ({ line: f.line, severity: f.severity, message: f.message }));
 }
 
 describe("lesson7 regression fixtures from database-gotchas", () => {
