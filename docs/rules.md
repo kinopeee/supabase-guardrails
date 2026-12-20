@@ -26,6 +26,7 @@ create policy "Anyone can read products" on public.products for select using (tr
 | [`security_definer_view`](#security_definer_view) | high | `0010_security_definer_view` |
 | [`auth_users_exposed`](#auth_users_exposed) | high | `0002_auth_users_exposed` |
 | [`function_search_path_mutable`](#function_search_path_mutable) | medium | `0011_function_search_path_mutable` |
+| [`dynamic_sql_injection`](#dynamic_sql_injection) | high |  |
 | [`drop_table`](#drop_table) | high |  |
 | [`drop_column`](#drop_column) | high |  |
 | [`drop_schema`](#drop_schema) | high |  |
@@ -304,6 +305,40 @@ begin
 end;
 $$;
 ```
+
+### dynamic_sql_injection
+
+**Dynamic SQL executes caller input.** Severity: high.
+
+Severity detail: high when a text argument clearly reaches EXECUTE in an API-exposed schema; medium when the source or schema exposure is uncertain, including calls through helper functions.
+
+Why: This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.
+
+PL/pgSQL can build a SQL string and run it with EXECUTE, RETURN QUERY EXECUTE, or OPEN ... FOR EXECUTE. Values must be passed separately with USING. Table and column names must be quoted with format %I, or better, chosen from fixed allowed strings. Concatenating text arguments, or using format %s for them, lets the caller change the SQL itself.
+
+Bad:
+
+```sql
+create function public.find_notes(p_title text) returns setof public.notes
+language plpgsql security definer set search_path = '' as $$
+begin
+  return query execute 'select * from public.notes where title = ''' || p_title || '''';
+end;
+$$;
+```
+
+Good:
+
+```sql
+create function public.find_notes(p_title text) returns setof public.notes
+language plpgsql security definer set search_path = '' as $$
+begin
+  return query execute 'select * from public.notes where title = $1' using p_title;
+end;
+$$;
+```
+
+Use USING for values. Use format %I only for table or column names, and prefer choosing sort fragments from fixed allowed strings.
 
 ## Destructive SQL
 

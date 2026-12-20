@@ -17,12 +17,16 @@ export interface Config {
   baseline: string;
   /** Force Supabase rules on/off. Default: auto-detect. */
   supabase?: boolean;
+  /** After a successful SQL write, tell the agent once per session about unrelated dynamic SQL findings. Default false. */
+  notifyExistingDynamicSql: boolean;
+  /** Include findings hidden by the baseline in that one-time notice. Default false. */
+  notifyExistingDynamicSqlIncludeBaseline: boolean;
   /** Directory the config was loaded from (absolute). */
   dir: string;
 }
 
 export function defaultConfig(dir: string): Config {
-  return { ignorePaths: [], rules: {}, failOn: "high", baseline: DEFAULT_BASELINE_FILE, dir };
+  return { ignorePaths: [], rules: {}, failOn: "high", baseline: DEFAULT_BASELINE_FILE, notifyExistingDynamicSql: false, notifyExistingDynamicSqlIncludeBaseline: false, dir };
 }
 
 /** Finds the nearest config file walking up from `start`, stopping at `stopAt` (inclusive). */

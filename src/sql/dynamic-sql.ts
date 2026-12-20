@@ -1,0 +1,707 @@
+import { parsePlPgSQLSync, parseSync } from "libpg-query";
+import type { RawFinding, Severity } from "../types";
+import { defElems, display, key, listToName, nameList, strVal, walk, type QualifiedName } from "./ast";
+import type { Statement } from "./parser";
+
+export interface DynamicLoc {
+  file: string;
+  line: number;
+  anchor: string;
+  ignoreRange: [number, number];
+}
+
+export interface DynamicCandidate {
+  statement: Statement;
+  node: any;
+  loc: DynamicLoc;
+  kind: "function" | "do";
+}
+
+export interface DynamicSqlOptions {
+  supabase: boolean;
+  exposedSchemas: string[];
+}
+
+type Risk = "safe" | "unknown" | "unsafe";
+
+interface ValueInfo {
+  risk: Risk;
+  /** Function input parameters whose text contributed to this value. */
+  sources: Set<string>;
+}
+
+interface VarInfo extends ValueInfo {
+  typeName: string;
+}
+
+type Env = Map<string, VarInfo>;
+
+interface ParamInfo {
+  name: string;
+  position: number;
+  typeName: string;
+  textLike: boolean;
+  safeType: boolean;
+}
+
+interface FunctionDef {
+  q: QualifiedName;
+  kind: "function" | "do";
+  candidate: DynamicCandidate;
+  pl: any;
+  datums: Array<{ refname: string; typeName: string; defaultVal?: any }>;
+  params: ParamInfo[];
+  exposed: boolean;
+  dangerousParams: Set<number>;
+}
+
+interface Ctx {
+  def: FunctionDef;
+  findings: RawFinding[];
+  helperRegistry?: Map<string, FunctionDef[]>;
+  helperReports: Set<string>;
+}
+
+const SAFE: ValueInfo = { risk: "safe", sources: new Set() };
+const UNKNOWN: ValueInfo = { risk: "unknown", sources: new Set() };
+const RISK_RANK: Record<Risk, number> = { safe: 0, unknown: 1, unsafe: 2 };
+
+const SAFE_TYPE = new Set([
+  "int2", "int4", "int8", "smallint", "integer", "bigint",
+  "serial", "smallserial", "bigserial", "serial2", "serial4", "serial8",
+  "numeric", "decimal", "real", "float4", "float8", "double precision", "money",
+  "bool", "boolean", "uuid", "date", "time", "timetz", "timestamp", "timestamptz",
+  "timestamp without time zone", "timestamp with time zone", "time without time zone", "time with time zone", "interval",
+]);
+const TEXT_TYPE = new Set(["text", "varchar", "bpchar", "char", "character", "character varying", "name"]);
+const COPY_FUNCS = new Set([
+  "lower", "upper", "trim", "btrim", "ltrim", "rtrim", "substr", "substring", "left", "right", "replace",
+  "regexp_replace", "translate", "split_part", "reverse", "repeat", "lpad", "rpad", "concat", "concat_ws",
+  "array_to_string", "to_char",
+]);
+const SAFE_NO_ARG_FUNCS = new Set([
+  "now", "version", "current_setting", "auth.uid", "auth.role", "auth.email", "auth.jwt",
+  "pg_catalog.now", "pg_catalog.version", "txid_current", "gen_random_uuid", "uuid_generate_v4",
+]);
+
+function cloneValue(v: ValueInfo): ValueInfo {
+  return { risk: v.risk, sources: new Set(v.sources) };
+}
+
+function combine(...values: ValueInfo[]): ValueInfo {
+  let risk: Risk = "safe";
+  const sources = new Set<string>();
+  for (const v of values) {
+    if (RISK_RANK[v.risk] > RISK_RANK[risk]) risk = v.risk;
+    for (const s of v.sources) sources.add(s);
+  }
+  return { risk, sources };
+}
+
+function capUnknown(v: ValueInfo): ValueInfo {
+  return v.risk === "unsafe" ? { risk: "unknown", sources: new Set(v.sources) } : cloneValue(v);
+}
+
+function copyEnv(env: Env): Env {
+  const out: Env = new Map();
+  for (const [k, v] of env) out.set(k, { ...cloneValue(v), typeName: v.typeName });
+  return out;
+}
+
+function normalizedType(typeName: string | undefined): string {
+  return (typeName ?? "").toLowerCase().replace(/\s+/g, " ").replace(/\(.*\)/, "").replace(/\[\]$/, "").replace(/^pg_catalog\./, "").trim();
+}
+
+function typeNameFromTypeName(node: any): string {
+  return nameList(node?.names).join(".") || node?.typname || "";
+}
+
+function isSafeType(typeName: string): boolean {
+  return SAFE_TYPE.has(normalizedType(typeName));
+}
+
+function isTextType(typeName: string): boolean {
+  return TEXT_TYPE.has(normalizedType(typeName));
+}
+
+function variant(node: any): [string, any] {
+  if (!node || typeof node !== "object") return ["", undefined];
+  const k = Object.keys(node)[0] ?? "";
+  return [k, node[k]];
+}
+
+function constString(node: any): string | undefined {
+  const [k, v] = variant(node);
+  if (k === "A_Const" && v?.sval) return v.sval.sval ?? "";
+  return undefined;
+}
+
+function columnName(node: any): string | undefined {
+  const fields = node?.fields ?? [];
+  const last = fields[fields.length - 1];
+  return strVal(last)?.toLowerCase();
+}
+
+function initialParamValue(p: ParamInfo): ValueInfo {
+  const sources = new Set([p.name]);
+  if (p.textLike) return { risk: "unsafe", sources };
+  if (p.safeType) return { risk: "safe", sources };
+  return { risk: "unknown", sources };
+}
+
+function lookupVar(name: string | undefined, env: Env): ValueInfo {
+  if (!name) return UNKNOWN;
+  const v = env.get(name.toLowerCase());
+  return v ? cloneValue(v) : UNKNOWN;
+}
+
+function evalFormat(args: any[], env: Env, evalNode: (node: any, env: Env) => ValueInfo): ValueInfo {
+  const fmt = constString(args[0]);
+  if (fmt === undefined) return combine(...args.map((a) => evalNode(a, env)), UNKNOWN);
+  let out = SAFE;
+  let next = 1;
+  let i = 0;
+  while (i < fmt.length) {
+    if (fmt[i] !== "%") {
+      i++;
+      continue;
+    }
+    if (fmt[i + 1] === "%") {
+      i += 2;
+      continue;
+    }
+    const m = fmt.slice(i).match(/^%(\d+\$)?[-+ 0-9]*([sIL])/);
+    if (!m) {
+      // A percent sign that is not a conversion is a runtime format() error, not a way for
+      // input to enter the SQL text. Treat it as literal text so a broken format string does
+      // not become a false SQL-injection finding.
+      i++;
+      continue;
+    }
+    const index = m[1] ? Number.parseInt(m[1], 10) : next++;
+    const arg = args[index];
+    if (arg) {
+      if (m[2] === "s") out = combine(out, evalNode(arg, env));
+      // %I quotes an identifier and %L quotes a literal, so those arguments do not carry risk.
+    }
+    i += m[0].length;
+  }
+  return out;
+}
+
+function evalNode(node: any, env: Env): ValueInfo {
+  if (!node || typeof node !== "object") return SAFE;
+  const [kind, n] = variant(node);
+  switch (kind) {
+    case "A_Const":
+    case "SQLValueFunction":
+    case "SetToDefault":
+      return SAFE;
+    case "ParamRef":
+      return lookupVar(`$${n.number}`, env);
+    case "ColumnRef":
+      return lookupVar(columnName(n), env);
+    case "TypeCast": {
+      if (isSafeType(typeNameFromTypeName(n.typeName))) return SAFE;
+      return evalNode(n.arg, env);
+    }
+    case "CollateClause":
+      return evalNode(n.arg, env);
+    case "CoalesceExpr":
+      return combine(...(n.args ?? []).map((a: any) => evalNode(a, env)));
+    case "NullIfExpr":
+      return evalNode(n.lexpr, env);
+    case "MinMaxExpr":
+      return combine(...(n.args ?? []).map((a: any) => evalNode(a, env)));
+    case "CaseExpr": {
+      const values: ValueInfo[] = [];
+      for (const w of n.args ?? []) {
+        const when = w.CaseWhen ?? w;
+        if (when.result) values.push(evalNode(when.result, env));
+      }
+      if (n.defresult) values.push(evalNode(n.defresult, env));
+      // The WHEN comparisons decide which fixed fragment is used; their input bytes are not copied
+      // into the result. Deliberately do not evaluate the conditions here.
+      return values.length ? combine(...values) : SAFE;
+    }
+    case "BoolExpr":
+    case "NullTest":
+    case "BooleanTest":
+      return SAFE;
+    case "SubLink":
+      return n.subselect ? UNKNOWN : SAFE;
+    case "A_Expr": {
+      const op = nameList(n.name).join(".").toLowerCase();
+      if (op === "||" || op.endsWith(".||")) return combine(evalNode(n.lexpr, env), evalNode(n.rexpr, env));
+      if (
+        n.kind === "AEXPR_OP" &&
+        ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "^", "~", "!~", "~*", "!~*"].includes(op)
+      ) {
+        return SAFE;
+      }
+      if (n.kind === "AEXPR_NULLIF") return evalNode(n.lexpr, env);
+      if (n.kind !== "AEXPR_OP") return SAFE;
+      // Unknown operators can be user-defined. Their result does not necessarily copy input text,
+      // so warn softly instead of treating it as a clear injection.
+      return capUnknown(combine(evalNode(n.lexpr, env), evalNode(n.rexpr, env)));
+    }
+    case "FuncCall": {
+      const parts = nameList(n.funcname).map((x) => x.toLowerCase());
+      const full = parts.join(".");
+      const base = parts[parts.length - 1] ?? "";
+      const args = n.args ?? [];
+      if (["quote_literal", "quote_nullable", "quote_ident"].includes(base)) return SAFE;
+      if (base === "format") return evalFormat(args, env, evalNode);
+      if (base === "concat" || base === "concat_ws") return combine(...args.map((a: any) => evalNode(a, env)));
+      if (COPY_FUNCS.has(base)) return combine(...args.map((a: any) => evalNode(a, env)));
+      if (args.length === 0 && (SAFE_NO_ARG_FUNCS.has(full) || SAFE_NO_ARG_FUNCS.has(base))) return SAFE;
+      if (args.length > 0) {
+        // A scalar function can transform its input but cannot make it safe merely by being unknown.
+        // Its return type and implementation are not traced here, so keep the taint at medium
+        // strength. Only the quote_* and format %I/%L forms above are treated as sanitizers.
+        return capUnknown(combine(...args.map((a: any) => evalNode(a, env))));
+      }
+      return UNKNOWN;
+    }
+    case "ArrayExpr":
+    case "RowExpr":
+      return combine(...(n.args ?? n.elements ?? []).map((a: any) => evalNode(a, env)));
+    default: {
+      // Prefer recall for unusual expression nodes: if a parameter can be copied through them, keep
+      // a medium-strength trace. Common boolean/comparison nodes are handled above.
+      const values: ValueInfo[] = [];
+      walk(n, (k, v) => {
+        if (["A_Const", "ColumnRef", "ParamRef", "FuncCall", "TypeCast", "CoalesceExpr", "CaseExpr", "A_Expr"].includes(k)) {
+          values.push(evalNode({ [k]: v }, env));
+          return false;
+        }
+        return undefined;
+      });
+      return values.length ? capUnknown(combine(...values)) : SAFE;
+    }
+  }
+}
+
+const exprCache = new Map<string, any | null>();
+
+function stripAssignment(text: string): string {
+  const i = text.indexOf(":=");
+  return i >= 0 ? text.slice(i + 2).trim() : text.trim();
+}
+
+function parseExpression(text: string, wholeQuery = false): any | null {
+  const key = `${wholeQuery ? "q" : "e"}:${text}`;
+  if (exprCache.has(key)) return exprCache.get(key);
+  let out: any | null = null;
+  try {
+    const parsed = parseSync(wholeQuery ? text : `select ${text}`);
+    const stmt = (parsed.stmts?.[0]?.stmt as any)?.SelectStmt;
+    out = wholeQuery ? stmt : stmt?.targetList?.[0]?.ResTarget?.val ?? null;
+  } catch {
+    out = null;
+  }
+  exprCache.set(key, out);
+  return out;
+}
+
+function evalPlExpr(expr: any, env: Env): ValueInfo {
+  const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
+  const whole = (expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode) === 0;
+  const normalized = whole ? text : stripAssignment(text);
+  const ast = parseExpression(normalized, whole);
+  if (!ast) return UNKNOWN;
+  if (whole) {
+    // A static SQL query is not itself a dynamic SQL string. Values it returns are database data,
+    // which is unknown for second-order injection purposes.
+    return UNKNOWN;
+  }
+  return evalNode(ast, env);
+}
+
+function statementKind(obj: any): [string, any] {
+  return variant(obj);
+}
+
+function targetName(stmt: any, exprText: string, datums: FunctionDef["datums"]): string | undefined {
+  if (typeof stmt.varno === "number" && datums[stmt.varno]?.refname) return datums[stmt.varno].refname.toLowerCase();
+  const lhs = exprText.slice(0, exprText.indexOf(":=")).trim();
+  const simple = lhs.match(/^(?:"([^"]+)"|([a-zA-Z_][\w$]*))/);
+  return (simple?.[1] ?? simple?.[2])?.toLowerCase();
+}
+
+function mergeBranches(base: Env, branches: Array<{ env: Env; written: Set<string> }>): Env {
+  const out = copyEnv(base);
+  const names = new Set<string>();
+  for (const b of branches) for (const n of b.written) names.add(n);
+  for (const name of names) {
+    const states: ValueInfo[] = [];
+    let unwritten = 0;
+    for (const b of branches) {
+      if (b.written.has(name)) states.push(b.env.get(name) ?? UNKNOWN);
+      else unwritten++;
+    }
+    if (unwritten > 0) states.push(base.get(name) ?? UNKNOWN);
+    const merged = combine(...states);
+    const typeName = base.get(name)?.typeName ?? branches.find((b) => b.env.has(name))?.env.get(name)?.typeName ?? "";
+    out.set(name, { ...merged, typeName });
+  }
+  return out;
+}
+
+function functionBody(node: any, kind: "function" | "do"): string {
+  const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
+  const arg = options.find((o) => o.name === "as")?.arg;
+  return arg?.List?.items?.map((x: any) => strVal(x) ?? "").join("") ?? strVal(arg) ?? "";
+}
+
+/** PL/pgSQL statement line numbers are relative to the function body, not to the CREATE statement. */
+function lineInFile(def: FunctionDef, plLine: number | undefined): number {
+  const body = functionBody(def.candidate.node, def.kind);
+  const text = def.candidate.statement.text;
+  const at = body ? text.indexOf(body) : -1;
+  let bodyLine = 1;
+  if (at >= 0) bodyLine = (text.slice(0, at).match(/\n/g) ?? []).length + 1;
+  return def.candidate.statement.startLine + bodyLine - 1 + Math.max(1, plLine ?? 1) - 1;
+}
+
+function fixText(params: string[]): string {
+  const p = params[0] ?? "p_input";
+  return [
+    `-- Bind values separately with USING. Example for ${p}:`,
+    `execute 'select row_to_json(t) from (select * from your_table where your_column = $1) t'`,
+    `  using ${p};`,
+    `-- Quote table or column names with %I, never %s:`,
+    `execute format('select row_to_json(t) from (select * from %I) t', ${p});`,
+    `-- For sort order or fixed SQL fragments, choose only fixed strings:`,
+    `v_order := case ${p}`,
+    `  when 'name asc' then 'name asc'`,
+    `  when 'name desc' then 'name desc'`,
+    `  else 'id asc'`,
+    `end;`,
+  ].join("\n");
+}
+
+function reportDynamic(ctx: Ctx, env: Env, stmt: any, queryExpr: any, execKind: string): void {
+  // The second pass exists only to find callers of dangerous helper functions. Running the
+  // direct EXECUTE check again would duplicate every direct finding.
+  if (ctx.helperRegistry) return;
+  const value = evalPlExpr(queryExpr, env);
+  if (value.risk === "safe") return;
+  const sourceNames = [...value.sources];
+  const params = ctx.def.params.filter((p) => sourceNames.includes(p.name) || sourceNames.includes(`$${p.position}`));
+  const clearText = value.risk === "unsafe" && params.some((p) => p.textLike);
+  const exposed = ctx.def.exposed;
+  const severity: Severity = clearText && exposed ? "high" : "medium";
+  for (const p of params) ctx.def.dangerousParams.add(p.position - 1);
+  const where = ctx.def.kind === "do" ? "This DO block" : `Function ${display(ctx.def.q)}`;
+  const who = params.length > 0 ? `parameter${params.length === 1 ? "" : "s"} ${params.map((p) => p.name).join(", ")}` : "a value the checker cannot trace";
+  const message = `${where} builds SQL text with ${who} and runs it with ${execKind} without quoting or binding that input.`;
+  const line = lineInFile(ctx.def, stmt.lineno);
+  const anchor = `${ctx.def.candidate.loc.anchor}|dynamic|${execKind}|${queryExpr?.PLpgSQL_expr?.query ?? ""}`.toLowerCase().replace(/\s+/g, " ");
+  ctx.findings.push({
+    ruleId: "dynamic_sql_injection",
+    severity,
+    file: ctx.def.candidate.loc.file,
+    line,
+    anchor,
+    ignoreRange: ctx.def.candidate.loc.ignoreRange,
+    message,
+    fix: fixText(params.map((p) => p.name)),
+  });
+}
+
+function helperMatches(fc: any, ctx: Ctx): Array<{ def: FunctionDef; paramIndexes: number[] }> {
+  if (!ctx.helperRegistry) return [];
+  const parts = nameList(fc.funcname).map((x) => x.toLowerCase());
+  if (parts.length === 0) return [];
+  const name = parts[parts.length - 1];
+  const out: Array<{ def: FunctionDef; paramIndexes: number[] }> = [];
+  const add = (schema?: string): void => {
+    const candidates = ctx.helperRegistry?.get(`${schema}.${name}`) ?? [];
+    for (const def of candidates) {
+      if (def.dangerousParams.size > 0) out.push({ def, paramIndexes: [...def.dangerousParams] });
+    }
+  };
+  if (parts.length >= 2) add(parts[parts.length - 2]);
+  else {
+    add(ctx.def.q.schema);
+    if (ctx.def.q.schema !== "public") add("public");
+    if (out.length === 0) {
+      for (const [k, defs] of ctx.helperRegistry) {
+        if (!k.endsWith(`.${name}`)) continue;
+        for (const def of defs) if (def.dangerousParams.size > 0) out.push({ def, paramIndexes: [...def.dangerousParams] });
+      }
+    }
+  }
+  return out;
+}
+
+function scanHelpersInAst(ast: any, env: Env, ctx: Ctx, lineno: number): void {
+  if (!ast || !ctx.helperRegistry) return;
+  walk(ast, (k, v) => {
+    if (k !== "FuncCall") return undefined;
+    for (const match of helperMatches(v, ctx)) {
+      let combined = SAFE;
+      const usedIndexes: number[] = [];
+      for (const index of match.paramIndexes) {
+        const argNode = (v.args ?? [])[index];
+        if (!argNode) continue;
+        const value = evalNode(argNode, env);
+        if (value.risk === "safe") continue;
+        combined = combine(combined, value);
+        usedIndexes.push(index);
+      }
+      if (usedIndexes.length === 0) continue;
+      const sourceNames = [...combined.sources];
+      const params = ctx.def.params.filter((p) => sourceNames.includes(p.name) || sourceNames.includes(`$${p.position}`));
+      const helperName = display(match.def.q);
+      const callerName = ctx.def.kind === "do" ? "anonymous DO block" : display(ctx.def.q);
+      const dedupe = `${callerName}|${helperName}|${lineno}`;
+      if (ctx.helperReports.has(dedupe)) continue;
+      ctx.helperReports.add(dedupe);
+      const line = lineInFile(ctx.def, lineno);
+      ctx.findings.push({
+        ruleId: "dynamic_sql_injection",
+        severity: "medium",
+        file: ctx.def.candidate.loc.file,
+        line,
+        anchor: `${ctx.def.candidate.loc.anchor}|helper|${helperName}|${usedIndexes.join(",")}`.toLowerCase().replace(/\s+/g, " "),
+        ignoreRange: ctx.def.candidate.loc.ignoreRange,
+        message: `${ctx.def.kind === "do" ? "This DO block" : `Function ${callerName}`} passes SQL text built from ${params.length ? `parameter${params.length === 1 ? "" : "s"} ${params.map((p) => p.name).join(", ")}` : "a value the checker cannot trace"} to ${helperName}, which executes it.`,
+        fix: fixText(params.map((p) => p.name)),
+      });
+    }
+    return undefined;
+  });
+}
+
+function scanPlExpr(expr: any, env: Env, ctx: Ctx, lineno: number): void {
+  const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
+  if (!text) return;
+  const whole = (expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode) === 0;
+  const normalized = whole ? text : stripAssignment(text);
+  const ast = parseExpression(normalized, whole);
+  scanHelpersInAst(ast, env, ctx, lineno);
+}
+
+interface FlowResult {
+  env: Env;
+  written: Set<string>;
+}
+
+function processList(stmts: any[], env: Env, ctx: Ctx): FlowResult {
+  let cur = env;
+  const written = new Set<string>();
+  for (const obj of stmts ?? []) {
+    const r = processStmt(obj, cur, ctx);
+    cur = r.env;
+    for (const w of r.written) written.add(w);
+  }
+  return { env: cur, written };
+}
+
+function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
+  const [kind, stmt] = statementKind(obj);
+  if (!kind.startsWith("PLpgSQL_stmt")) return { env: inputEnv, written: new Set() };
+  const lineno = stmt?.lineno ?? 1;
+  switch (kind) {
+    case "PLpgSQL_stmt_block": {
+      const inner = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
+      // PL/pgSQL exceptions do not make the assigned values safe; keep the normal flow result.
+      return inner;
+    }
+    case "PLpgSQL_stmt_assign": {
+      scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
+      const text = stmt.expr?.PLpgSQL_expr?.query ?? "";
+      const target = targetName(stmt, text, ctx.def.datums);
+      const value = evalPlExpr(stmt.expr, inputEnv);
+      const env = copyEnv(inputEnv);
+      const written = new Set<string>();
+      if (target) {
+        const existing = inputEnv.get(target);
+        const typeName = existing?.typeName ?? "";
+        env.set(target, { ...(isSafeType(typeName) ? SAFE : value), typeName });
+        written.add(target);
+      }
+      return { env, written };
+    }
+    case "PLpgSQL_stmt_dynexecute": {
+      scanPlExpr(stmt.query, inputEnv, ctx, lineno);
+      reportDynamic(ctx, inputEnv, stmt, stmt.query, "EXECUTE");
+      for (const p of stmt.params ?? []) scanPlExpr(p, inputEnv, ctx, lineno);
+      return { env: inputEnv, written: new Set() };
+    }
+    case "PLpgSQL_stmt_return_query": {
+      if (stmt.dynquery) {
+        scanPlExpr(stmt.dynquery, inputEnv, ctx, lineno);
+        reportDynamic(ctx, inputEnv, stmt, stmt.dynquery, "RETURN QUERY EXECUTE");
+      }
+      if (stmt.query) scanPlExpr(stmt.query, inputEnv, ctx, lineno);
+      return { env: inputEnv, written: new Set() };
+    }
+    case "PLpgSQL_stmt_open": {
+      if (stmt.dynquery) {
+        scanPlExpr(stmt.dynquery, inputEnv, ctx, lineno);
+        reportDynamic(ctx, inputEnv, stmt, stmt.dynquery, "OPEN ... FOR EXECUTE");
+      }
+      if (stmt.query) scanPlExpr(stmt.query, inputEnv, ctx, lineno);
+      return { env: inputEnv, written: new Set() };
+    }
+    case "PLpgSQL_stmt_if": {
+      scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
+      const branches: FlowResult[] = [];
+      branches.push(processList(stmt.then_body ?? [], copyEnv(inputEnv), ctx));
+      for (const e of stmt.elsif_list ?? []) {
+        const elif = e.PLpgSQL_if_elsif ?? e;
+        scanPlExpr(elif.cond, inputEnv, ctx, elif.lineno ?? lineno);
+        branches.push(processList(elif.stmts ?? [], copyEnv(inputEnv), ctx));
+      }
+      if (stmt.else_body) branches.push(processList(stmt.else_body, copyEnv(inputEnv), ctx));
+      else branches.push({ env: copyEnv(inputEnv), written: new Set() });
+      return { env: mergeBranches(inputEnv, branches), written: new Set([...new Set(branches.flatMap((b) => [...b.written]))]) };
+    }
+    case "PLpgSQL_stmt_case": {
+      scanPlExpr(stmt.t_expr, inputEnv, ctx, lineno);
+      const branches: FlowResult[] = [];
+      for (const w of stmt.when_clauses ?? []) {
+        const clause = w.PLpgSQL_when_clause ?? w;
+        scanPlExpr(clause.expr, inputEnv, ctx, clause.lineno ?? lineno);
+        branches.push(processList(clause.stmts ?? [], copyEnv(inputEnv), ctx));
+      }
+      if (stmt.else_body) branches.push(processList(stmt.else_body, copyEnv(inputEnv), ctx));
+      else branches.push({ env: copyEnv(inputEnv), written: new Set() });
+      return { env: mergeBranches(inputEnv, branches), written: new Set([...new Set(branches.flatMap((b) => [...b.written]))]) };
+    }
+    case "PLpgSQL_stmt_loop":
+    case "PLpgSQL_stmt_while":
+    case "PLpgSQL_stmt_fori":
+    case "PLpgSQL_stmt_forq":
+    case "PLpgSQL_stmt_fors":
+    case "PLpgSQL_stmt_forc":
+    case "PLpgSQL_stmt_foreach_a": {
+      scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
+      scanPlExpr(stmt.query, inputEnv, ctx, lineno);
+      scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
+      const body = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
+      // The loop may run zero times, so the incoming state always remains possible.
+      return { env: mergeBranches(inputEnv, [body, { env: copyEnv(inputEnv), written: new Set() }]), written: body.written };
+    }
+    default: {
+      // Expressions in PERFORM, GET DIAGNOSTICS, cursor arguments and less common statements still
+      // get scanned for helper calls. Unknown nested statement lists are processed conservatively.
+      for (const value of Object.values(stmt ?? {})) {
+        if ((value as any)?.PLpgSQL_expr) scanPlExpr(value, inputEnv, ctx, lineno);
+        else if (Array.isArray(value) && value.some((x) => Object.keys(x ?? {})[0]?.startsWith("PLpgSQL_stmt"))) {
+          processList(value, inputEnv, ctx);
+        }
+      }
+      return { env: inputEnv, written: new Set() };
+    }
+  }
+}
+
+function inputParams(node: any): ParamInfo[] {
+  const out: ParamInfo[] = [];
+  let position = 0;
+  for (const raw of node?.parameters ?? []) {
+    const p = raw.FunctionParameter ?? raw;
+    const mode = p.mode ?? "FUNC_PARAM_DEFAULT";
+    if (!["FUNC_PARAM_DEFAULT", "FUNC_PARAM_IN", "FUNC_PARAM_INOUT", "FUNC_PARAM_VARIADIC"].includes(mode)) continue;
+    position++;
+    const typeName = typeNameFromTypeName(p.argType);
+    const name = (p.name ?? `$${position}`).toLowerCase();
+    out.push({ name, position, typeName, textLike: isTextType(typeName), safeType: isSafeType(typeName) });
+  }
+  return out;
+}
+
+function datumList(pl: any): Array<{ refname: string; typeName: string }> {
+  return (pl?.datums ?? [])
+    .map((d: any) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec)
+    .filter(Boolean)
+    .map((d: any) => ({ refname: String(d.refname ?? "").toLowerCase(), typeName: d.datatype?.PLpgSQL_type?.typname ?? "", defaultVal: d.default_val }));
+}
+
+function buildEnv(def: FunctionDef): Env {
+  const env: Env = new Map();
+  for (const d of def.datums) {
+    if (!d.refname) continue;
+    env.set(d.refname, { risk: "safe", sources: new Set(), typeName: d.typeName });
+  }
+  for (const p of def.params) {
+    const typeName = def.datums.find((d) => d.refname === p.name || d.refname === `$${p.position}`)?.typeName ?? p.typeName;
+    p.typeName = typeName || p.typeName;
+    p.textLike = isTextType(p.typeName);
+    p.safeType = isSafeType(p.typeName);
+    const v = initialParamValue(p);
+    env.set(p.name, { ...v, typeName: p.typeName });
+    env.set(`$${p.position}`, { ...cloneValue(v), typeName: p.typeName });
+  }
+  for (const d of def.datums) {
+    if (!d.refname || !d.defaultVal || def.params.some((p) => p.name === d.refname || `$${p.position}` === d.refname)) continue;
+    const value = evalPlExpr(d.defaultVal, env);
+    env.set(d.refname, { ...(isSafeType(d.typeName) ? SAFE : value), typeName: d.typeName });
+  }
+  return env;
+}
+
+function analyzeOne(def: FunctionDef, helperRegistry?: Map<string, FunctionDef[]>): RawFinding[] {
+  const findings: RawFinding[] = [];
+  const env = buildEnv(def);
+  const ctx: Ctx = { def, findings, helperRegistry, helperReports: new Set<string>() };
+  const action = def.pl?.action?.PLpgSQL_stmt_block;
+  if (action) processList(action.body ?? [], env, ctx);
+  return findings;
+}
+
+function languageOf(node: any, kind: "function" | "do"): string {
+  const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
+  const lang = options.find((o) => o.name === "language");
+  return (strVal(lang?.arg) ?? (kind === "do" ? "plpgsql" : "sql")).toLowerCase();
+}
+
+function makeDef(candidate: DynamicCandidate, options: DynamicSqlOptions): FunctionDef | undefined {
+  const lang = languageOf(candidate.node, candidate.kind);
+  if (lang !== "plpgsql") return undefined;
+  let parsed: any;
+  try {
+    parsed = parsePlPgSQLSync(candidate.statement.text);
+  } catch {
+    return undefined;
+  }
+  const pl = parsed.plpgsql_funcs?.[0]?.PLpgSQL_function;
+  if (!pl?.action) return undefined;
+  const q = candidate.kind === "function" ? listToName(nameList(candidate.node.funcname)) : { schema: "", name: "anonymous_do" };
+  return {
+    q,
+    kind: candidate.kind,
+    candidate,
+    pl,
+    datums: datumList(pl),
+    params: candidate.kind === "function" ? inputParams(candidate.node) : [],
+    exposed: options.supabase && options.exposedSchemas.includes(q.schema),
+    dangerousParams: new Set(),
+  };
+}
+
+/**
+ * Finds PL/pgSQL dynamic SQL whose text contains caller input. The first pass traces assignments
+ * inside each function with the real PL/pgSQL parser. The second pass uses the dangerous helper
+ * functions found in the same project and reports callers that pass tainted SQL fragments to them.
+ */
+export function analyzeDynamicSql(candidates: DynamicCandidate[], options: DynamicSqlOptions): RawFinding[] {
+  const defs = candidates.map((c) => makeDef(c, options)).filter((d): d is FunctionDef => d !== undefined);
+  const findings: RawFinding[] = [];
+  for (const def of defs) findings.push(...analyzeOne(def));
+
+  const registry = new Map<string, FunctionDef[]>();
+  for (const def of defs) {
+    if (def.kind !== "function" || def.dangerousParams.size === 0) continue;
+    const k = key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() });
+    registry.set(k, [...(registry.get(k) ?? []), def]);
+  }
+  if (registry.size > 0) {
+    for (const def of defs) findings.push(...analyzeOne(def, registry));
+  }
+  return findings;
+}

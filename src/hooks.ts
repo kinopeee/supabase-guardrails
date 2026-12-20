@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
-import { findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
+import { discoverFiles, findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
 import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
@@ -28,6 +28,8 @@ interface HookOutcome {
   what: "write" | "edit" | "command" | "SQL";
   /** Findings span several files, so the message names the file of each one. */
   showFile?: boolean;
+  /** Non-blocking extra context, used for pre-existing dynamic SQL findings when enabled. */
+  notice?: string;
 }
 
 export interface HookResult {
@@ -285,6 +287,42 @@ function takeShellSnapshot(payload: any): ShellSnapshot | undefined {
   }
 }
 
+function noticePath(sessionKey: string, root: string): string {
+  return path.join(stateDir(), createHash("sha1").update(`${sessionKey}:${root}:dynamic-sql-notice`).digest("hex"));
+}
+
+function claimNotice(sessionKey: string, root: string): boolean {
+  try {
+    ensureStateDir();
+    fs.writeFileSync(noticePath(sessionKey, root), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opt-in experiment hook: after one SQL write succeeds, look for dynamic SQL injection findings
+ * elsewhere in the project and mention them once. The scan only runs when enabled, so the default
+ * hook path and timing are unchanged.
+ */
+async function existingDynamicSqlNotice(root: string, excludeFile: string, config: Config, payload: any): Promise<string | undefined> {
+  if (!config.notifyExistingDynamicSql) return undefined;
+  const sessionKey = String(payload.session_id ?? payload.conversation_id ?? "unknown-session");
+  const { sqlFiles } = discoverFiles(["."], root);
+  if (sqlFiles.length === 0) return undefined;
+  const excludeRel = toPosix(path.relative(root, excludeFile));
+  const res = await runCheck({ cwd: root, sqlFiles, otherFiles: [], config, useBaseline: true });
+  const findings = res.findings.filter(
+    (f) => f.ruleId === "dynamic_sql_injection" && !f.ignored && (config.notifyExistingDynamicSqlIncludeBaseline || !f.baselined) && f.file !== excludeRel,
+  );
+  if (findings.length === 0) return undefined;
+  if (!claimNotice(sessionKey, root)) return undefined;
+  const shown = findings.slice(0, 5).map((f) => `${f.file}:${f.line}`).join(", ");
+  const more = findings.length > 5 ? ` and ${findings.length - 5} more` : "";
+  return `Separate from this change, dynamic_sql_injection findings remain in ${shown}${more}. Whether to fix them depends on the request, but mention in the PR description that they remain.`;
+}
+
 async function evaluate(action: Action, root: string, payload: any): Promise<HookOutcome | undefined> {
   switch (action.kind) {
     case "write": {
@@ -299,7 +337,9 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const abs = path.resolve(root, action.filePath);
       if (!isCheckable(abs) || !fs.existsSync(abs)) return undefined;
       const findings = (await checkFile(abs, root, undefined)).filter((f) => f.severity !== "low");
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write" };
+      const config = loadConfig(path.dirname(abs), root);
+      const notice = abs.endsWith(".sql") ? await existingDynamicSqlNotice(root, abs, config, payload) : undefined;
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path.relative(root, abs)), what: "write", notice };
     }
     case "shell": {
       // Claude Code reports the shell's current directory as the payload's top-level cwd.
@@ -421,13 +461,19 @@ function claimOnce(payload: any, phase: string): boolean {
 function render(dialect: Dialect, event: string, outcome: HookOutcome | undefined): HookResult {
   const isPreEvent = CURSOR_PRE_EVENTS.has(event) || event === "PreToolUse";
   if (!outcome || outcome.decision === "allow" || outcome.findings.length === 0) {
+    if (outcome?.phase === "post" && outcome.notice) {
+      if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: outcome.notice }), exitCode: 0, decision: "context" };
+      const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
+      return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: outcome.notice } }), exitCode: 0, decision: "context" };
+    }
     if (dialect === "cursor") return { stdout: isPreEvent ? JSON.stringify({ permission: "allow" }) : "{}", exitCode: 0, decision: "allow" };
     return { stdout: "", exitCode: 0, decision: "allow" };
   }
 
   if (outcome.phase === "post") {
     const hasHigh = outcome.findings.some((f) => f.severity === "high");
-    const msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
+    let msg = formatAgentMessage(outcome.findings, { action: "warning", target: outcome.target, what: "write", showFile: outcome.showFile });
+    if (outcome.notice) msg += `\n\n${outcome.notice}`;
     if (dialect === "cursor") return { stdout: JSON.stringify({ additional_context: msg }), exitCode: 0, decision: "context" };
     const hookEventName = event === "PostToolUseFailure" ? event : "PostToolUse";
     const out: any = { hookSpecificOutput: { hookEventName, additionalContext: msg } };

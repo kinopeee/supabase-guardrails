@@ -16,6 +16,7 @@ import {
   strVal,
   type QualifiedName,
 } from "./ast";
+import { analyzeDynamicSql, type DynamicCandidate } from "./dynamic-sql";
 import { parseSql, type Statement } from "./parser";
 
 export interface SqlInput {
@@ -159,6 +160,7 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
   const tables = new Map<string, TableInfo>();
   const views = new Map<string, ViewInfo>();
   const functions = new Map<string, FunctionInfo>();
+  const dynamicCandidates: DynamicCandidate[] = [];
   const exposed = new Set(options.exposedSchemas);
 
   const tableFor = (q: QualifiedName): TableInfo => {
@@ -521,8 +523,12 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
             if (opt.name === "set" && opt.arg?.VariableSetStmt?.name === "search_path") searchPath = true;
           }
           functions.set(key(q), { q, created: locOf(s), definer, searchPath });
+          dynamicCandidates.push({ statement: s, node: n, loc: locOf(s), kind: "function" });
           break;
         }
+        case "DoStmt":
+          dynamicCandidates.push({ statement: s, node: n, loc: locOf(s), kind: "do" });
+          break;
         case "AlterFunctionStmt": {
           const q = listToName(nameList(n.func?.objname));
           const f = functions.get(key(q));
@@ -638,6 +644,8 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
       fix,
     });
   }
+
+  findings.push(...analyzeDynamicSql(dynamicCandidates, { supabase: options.supabase, exposedSchemas: options.exposedSchemas }));
 
   for (const f of functions.values()) {
     if (!f.definer || f.searchPath) continue;
