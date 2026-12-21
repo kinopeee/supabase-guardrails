@@ -3641,7 +3641,7 @@ var RULES = [
     id: "dynamic_sql_injection",
     title: "Dynamic SQL executes caller input",
     severity: "high",
-    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain.",
+    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain. For overloaded helpers, every matching function must execute unsafe input for a high finding. An unqualified call with SET search_path FROM CURRENT or TO DEFAULT is at most medium.",
     category: "functions",
     why: "This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.",
     details: "PL/pgSQL can build a SQL string and run it with EXECUTE, RETURN QUERY EXECUTE, or OPEN ... FOR EXECUTE. Values must be passed separately with USING. Table and column names must be quoted with format %I, or better, chosen from fixed allowed strings. Concatenating text arguments, or using format %s for them, lets the caller change the SQL itself."
@@ -4052,7 +4052,7 @@ var SAFE_NO_ARG_FUNCS = /* @__PURE__ */ new Set([
   "gen_random_uuid",
   "uuid_generate_v4"
 ]);
-var activeSqlFunctions = /* @__PURE__ */ new Map();
+var activeFunctions = /* @__PURE__ */ new Map();
 var activeSqlSearchPath;
 var evaluatingSqlFunctions = /* @__PURE__ */ new Set();
 function cloneValue(v) {
@@ -4213,12 +4213,12 @@ function argumentTypeScore(actual, expected) {
   if (normalizedType(actual) === normalizedType(expected)) return 3;
   return 2;
 }
-function resolveOverload(defs, args, env) {
+function bestOverloads(defs, args, env) {
   const sameArity = (defs ?? []).filter((def) => {
     const required = def.params.filter((p) => !p.hasDefault).length;
     return args.length >= required && args.length <= def.params.length;
   });
-  if (sameArity.length === 0) return void 0;
+  if (sameArity.length === 0) return [];
   const scored = sameArity.map((def) => {
     let score = 0;
     for (let i = 0; i < args.length; i++) {
@@ -4229,34 +4229,35 @@ function resolveOverload(defs, args, env) {
     return { def, score };
   }).filter((entry) => entry.score >= 0);
   const best = Math.max(...scored.map((entry) => entry.score), -1);
-  const winners = scored.filter((entry) => entry.score === best);
-  return winners.length === 1 ? winners[0].def : void 0;
+  return scored.filter((entry) => entry.score === best).map((entry) => entry.def);
 }
-function resolveNamedFunction(functions, parts, args, env, searchPath) {
-  if (parts.length === 0) return void 0;
+function resolveFunctions(parts, args, env, searchPath) {
+  if (!parts.length) return [];
   const name = parts[parts.length - 1];
-  if (parts.length >= 2) return resolveOverload(functions.get(`${parts[parts.length - 2]}.${name}`), args, env);
-  const inSchema = (schema) => resolveOverload(functions.get(`${schema}.${name}`), args, env);
-  if (searchPath !== void 0) {
+  const inSchema = (schema) => bestOverloads(activeFunctions.get(`${schema}.${name}`), args, env);
+  if (parts.length >= 2) return inSchema(parts[parts.length - 2]);
+  if (Array.isArray(searchPath)) {
     for (const schema of searchPath) {
       if (!schema || schema === "$user") continue;
       const found = inSchema(schema);
-      if (found) return found;
+      if (found.length) return found;
     }
-    return void 0;
+    return [];
   }
-  const publicMatch = inSchema("public");
-  if (publicMatch) return publicMatch;
+  if (searchPath === void 0) {
+    const publicMatches = inSchema("public");
+    if (publicMatches.length) return publicMatches;
+  }
   const matches = [];
-  for (const [k, defs] of functions) {
-    if (!k.endsWith(`.${name}`)) continue;
-    const found = resolveOverload(defs, args, env);
-    if (found) matches.push(found);
+  for (const [k, defs] of activeFunctions) {
+    if (k.endsWith(`.${name}`)) matches.push(...bestOverloads(defs, args, env));
   }
-  return matches.length === 1 ? matches[0] : void 0;
+  return matches;
 }
 function sqlFunctionLookup(parts, args, env) {
-  return resolveNamedFunction(activeSqlFunctions, parts, args, env, activeSqlSearchPath);
+  if (parts.length === 1 && activeSqlSearchPath === "dynamic") return void 0;
+  const matches = resolveFunctions(parts, args, env, activeSqlSearchPath);
+  return matches.length === 1 ? matches[0].sql : void 0;
 }
 function evalSqlFunction(def, args, env) {
   const argValues = args.map((a) => evalNode(a, env));
@@ -4755,7 +4756,7 @@ function hasShadowedVariableRef(expr, ctx) {
   return hasShadowedVariableAst(ast, ctx);
 }
 function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
-  if (ctx.helperRegistry) return;
+  if (ctx.scanHelpers) return;
   const value = evalPlExpr(queryExpr, env);
   if (value.risk === "safe") return;
   const sourceNames = [...value.sources];
@@ -4785,57 +4786,51 @@ function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
     fix: fixText(params, ctx.def)
   });
 }
-function helperMatches(fc, env, ctx) {
-  if (!ctx.helperRegistry) return [];
-  const parts = nameList(fc.funcname).map((x) => x.toLowerCase());
-  const def = resolveNamedFunction(ctx.helperRegistry, parts, fc.args ?? [], env, ctx.def.searchPath);
-  return def && def.dangerousParams.size > 0 ? [{ def, paramIndexes: [...def.dangerousParams] }] : [];
-}
 function scanHelpersInAst(ast, env, ctx, lineno) {
-  if (!ast || !ctx.helperRegistry) return;
+  if (!ast || !ctx.scanHelpers) return;
   walk(ast, (k, v) => {
     if (k !== "FuncCall") return void 0;
-    for (const match of helperMatches(v, env, ctx)) {
-      let combined = SAFE;
-      const usedIndexes = [];
-      const highSources = /* @__PURE__ */ new Set();
-      let shadowedHighArgument = false;
-      for (const index of match.paramIndexes) {
-        const argNode = (v.args ?? [])[index];
-        if (!argNode) continue;
-        const value = evalNode(argNode, env);
-        if (value.risk === "safe") continue;
-        for (const kind of match.def.paramUseKinds.get(index + 1) ?? []) addUseKind(ctx, value, kind);
-        combined = combine(combined, value);
-        usedIndexes.push(index);
-        if (value.risk === "unsafe" && match.def.dangerousParamSeverity.get(index) === "high") {
-          for (const source of value.sources) highSources.add(source);
-          if (hasShadowedVariableAst(argNode, ctx)) shadowedHighArgument = true;
-        }
+    const parts = nameList(v.funcname).map((x) => x.toLowerCase());
+    const matches = resolveFunctions(parts, v.args ?? [], env, ctx.def.searchPath);
+    if (!matches.some((m) => m.executor?.dangerousParams.size)) return void 0;
+    const usedIndexes = [];
+    const sources = /* @__PURE__ */ new Set();
+    const highTargets = /* @__PURE__ */ new Set();
+    const params = ctx.def.params;
+    for (const [index, arg] of (v.args ?? []).entries()) {
+      const targets = matches.filter((m) => m.executor?.dangerousParams.has(index));
+      if (!targets.length) continue;
+      const value = evalNode(arg, env);
+      if (value.risk === "safe") continue;
+      usedIndexes.push(index);
+      for (const source of value.sources) sources.add(source);
+      const inputs2 = params.filter((p) => value.sources.has(p.name) || value.sources.has(`$${p.position}`));
+      const shadowed = inputs2.some((p) => ctx.def.datums.filter((d) => d.refname === p.name || d.refname === `$${p.position}`).length > 1);
+      const high = value.risk === "unsafe" && inputs2.some((p) => p.textLike) && !shadowed && !hasShadowedVariableAst(arg, ctx);
+      for (const target of targets) {
+        for (const kind of target.executor?.paramUseKinds.get(index + 1) ?? []) addUseKind(ctx, value, kind);
+        if (high && target.executor?.dangerousParamSeverity.get(index) === "high") highTargets.add(target);
       }
-      if (usedIndexes.length === 0) continue;
-      const sourceNames = [...combined.sources];
-      const params = ctx.def.params.filter((p) => sourceNames.includes(p.name) || sourceNames.includes(`$${p.position}`));
-      const highParams = ctx.def.params.filter((p) => highSources.has(p.name) || highSources.has(`$${p.position}`));
-      const shadowed = shadowedHighArgument || highParams.some((p) => ctx.def.datums.filter((d) => d.refname === p.name || d.refname === `$${p.position}`).length > 1);
-      const severity = ctx.def.exposed && !shadowed && highParams.some((p) => p.textLike) ? "high" : "medium";
-      const helperName = display(match.def.q);
-      const callerName = ctx.def.kind === "do" ? "anonymous DO block" : display(ctx.def.q);
-      const dedupe = `${callerName}|${helperName}|${lineno}`;
-      if (ctx.helperReports.has(dedupe)) continue;
-      ctx.helperReports.add(dedupe);
-      const line = lineInFile(ctx.def, lineno);
-      ctx.findings.push({
-        ruleId: "dynamic_sql_injection",
-        severity,
-        file: ctx.def.candidate.loc.file,
-        line,
-        anchor: `${ctx.def.candidate.loc.anchor}|helper|${helperName}|${usedIndexes.join(",")}`.toLowerCase().replace(/\s+/g, " "),
-        ignoreRange: ctx.def.candidate.loc.ignoreRange,
-        message: `${ctx.def.kind === "do" ? "This DO block" : `Function ${callerName}`} builds SQL text from ${params.length ? `parameter${params.length === 1 ? "" : "s"} ${params.map((p) => p.name).join(", ")}` : "a value the checker cannot trace"} and passes that string to ${helperName}, where it is executed.`,
-        fix: fixText(params, ctx.def, helperName)
-      });
     }
+    if (!usedIndexes.length) return void 0;
+    const inputs = params.filter((p) => sources.has(p.name) || sources.has(`$${p.position}`));
+    const uncertainPath = parts.length === 1 && (ctx.def.searchPath === "dynamic" || matches.some((m) => m.q.schema !== matches[0].q.schema));
+    const certain = !uncertainPath && highTargets.size === matches.length;
+    const helperName = uncertainPath ? parts[0] : display(matches[0].q);
+    const callerName = ctx.def.kind === "do" ? "anonymous DO block" : display(ctx.def.q);
+    const dedupe = `${callerName}|${helperName}|${lineno}`;
+    if (ctx.helperReports.has(dedupe)) return void 0;
+    ctx.helperReports.add(dedupe);
+    ctx.findings.push({
+      ruleId: "dynamic_sql_injection",
+      severity: ctx.def.exposed && certain ? "high" : "medium",
+      file: ctx.def.candidate.loc.file,
+      line: lineInFile(ctx.def, lineno),
+      anchor: `${ctx.def.candidate.loc.anchor}|helper|${helperName}|${usedIndexes.join(",")}`.toLowerCase().replace(/\s+/g, " "),
+      ignoreRange: ctx.def.candidate.loc.ignoreRange,
+      message: `${ctx.def.kind === "do" ? "This DO block" : `Function ${callerName}`} builds SQL text from ${inputs.length ? `parameter${inputs.length === 1 ? "" : "s"} ${inputs.map((p) => p.name).join(", ")}` : "a value the checker cannot trace"} and passes that string to ${helperName}, where it ${certain ? "is" : "may be"} executed.`,
+      fix: fixText(inputs, ctx.def, helperName)
+    });
     return void 0;
   });
 }
@@ -5129,10 +5124,10 @@ function buildEnv(def) {
   }
   return env;
 }
-function analyzeOne(def, helperRegistry) {
+function analyzeOne(def, scanHelpers = false) {
   const findings = [];
   const action = def.pl?.action?.PLpgSQL_stmt_block;
-  const ctx = { def, findings, helperRegistry, helperReports: /* @__PURE__ */ new Set(), blockStack: action ? [action] : [] };
+  const ctx = { def, findings, scanHelpers, helperReports: /* @__PURE__ */ new Set(), blockStack: action ? [action] : [] };
   const previousSearchPath = activeSqlSearchPath;
   activeSqlSearchPath = def.searchPath;
   try {
@@ -5150,7 +5145,7 @@ function configuredSearchPath(node, kind) {
   const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
   const setting = options.find((o) => o.name === "set" && o.arg?.VariableSetStmt?.name === "search_path")?.arg?.VariableSetStmt;
   if (!setting) return void 0;
-  if (setting.kind === "VAR_RESET") return [];
+  if (setting.kind !== "VAR_SET_VALUE") return "dynamic";
   return (setting.args ?? []).map((arg) => (constString(arg) ?? "").toLowerCase());
 }
 function languageOf(node, kind) {
@@ -5197,60 +5192,46 @@ function makeDef(candidate, options) {
     searchPath: configuredSearchPath(candidate.node, candidate.kind)
   };
 }
-function analyzeDynamicSqlWithRegistry(candidates, options) {
-  const parsedDefs = candidates.map((c) => makeDef(c, options)).filter((d) => d !== void 0);
-  const latestFunctions = /* @__PURE__ */ new Map();
-  const doBlocks = [];
-  for (const def of parsedDefs) {
-    if (def.kind === "do") {
-      doBlocks.push(def);
-      continue;
-    }
-    const signature = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
-    latestFunctions.set(signature, def);
-  }
-  const defs = [...latestFunctions.values(), ...doBlocks];
-  const findings = [];
-  for (const def of defs) findings.push(...analyzeOne(def));
-  const registry = /* @__PURE__ */ new Map();
-  for (const def of defs) {
-    if (def.kind !== "function") continue;
-    const k = key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() });
-    registry.set(k, [...registry.get(k) ?? [], def]);
-  }
-  if (registry.size > 0) {
-    for (const def of defs) findings.push(...analyzeOne(def, registry));
-  }
-  const seen = /* @__PURE__ */ new Set();
-  return findings.filter((f) => {
-    const k = `${f.file}\0${f.line}\0${f.ruleId}\0${f.severity}\0${f.message}\0${f.anchor}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
-}
 function analyzeDynamicSql(candidates, options) {
-  const latestSqlFunctions = /* @__PURE__ */ new Map();
+  const latest = /* @__PURE__ */ new Map();
+  const blocks = [];
   for (const candidate of candidates) {
-    if (candidate.kind !== "function" || languageOf(candidate.node, candidate.kind) !== "sql") continue;
+    if (candidate.kind === "do") blocks.push(candidate);
+    else {
+      const identity = createFunctionIdentity(candidate.node);
+      if (identity) latest.set(identity.signature, candidate);
+    }
+  }
+  const registry = /* @__PURE__ */ new Map();
+  const defs = [];
+  for (const candidate of [...latest.values(), ...blocks]) {
+    const executor = makeDef(candidate, options);
+    if (executor) defs.push(executor);
+    if (candidate.kind === "do") continue;
+    const sql = makeSqlFunctionDef(candidate);
     const q = listToName(nameList(candidate.node.funcname));
-    const params = inputParams(candidate.node);
-    const signature = `${key(q)}(${params.map((p) => p.signatureType).join(",")})`;
-    const def = makeSqlFunctionDef(candidate);
-    if (def) latestSqlFunctions.set(signature, def);
-    else latestSqlFunctions.delete(signature);
+    const params = executor?.params ?? sql?.params ?? inputParams(candidate.node);
+    const k = key({ schema: q.schema.toLowerCase(), name: q.name.toLowerCase() });
+    const overloads = registry.get(k) ?? [];
+    overloads.push({ q, params, sql, executor });
+    registry.set(k, overloads);
   }
-  const sqlFunctions = /* @__PURE__ */ new Map();
-  for (const def of latestSqlFunctions.values()) {
-    const k = key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() });
-    sqlFunctions.set(k, [...sqlFunctions.get(k) ?? [], def]);
-  }
-  const previous = activeSqlFunctions;
-  activeSqlFunctions = sqlFunctions;
+  const previous = activeFunctions;
+  activeFunctions = registry;
   try {
-    return analyzeDynamicSqlWithRegistry(candidates, options);
+    const findings = defs.flatMap((def) => analyzeOne(def));
+    if (defs.some((def) => def.dangerousParams.size)) {
+      for (const def of defs) findings.push(...analyzeOne(def, true));
+    }
+    const seen = /* @__PURE__ */ new Set();
+    return findings.filter((f) => {
+      const k = `${f.file}\0${f.line}\0${f.ruleId}\0${f.severity}\0${f.message}\0${f.anchor}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
   } finally {
-    activeSqlFunctions = previous;
+    activeFunctions = previous;
   }
 }
 
@@ -6397,9 +6378,6 @@ function inspectProject(cwd, options = {}) {
   lines.push(problems === 0 ? "doctor: no problems found." : `doctor: ${problems} problem${problems === 1 ? "" : "s"} found.`);
   return { lines, problems, untracked: [...new Set(untracked)] };
 }
-function commitPaths(files) {
-  return [...new Set(files.map((file) => file.startsWith(".supabase-guardrails/") ? ".supabase-guardrails" : file))].sort();
-}
 function shellQuote(file) {
   return /^[A-Za-z0-9_./-]+$/.test(file) ? file : `'${file.replace(/'/g, `'\\''`)}'`;
 }
@@ -6408,7 +6386,8 @@ function runDoctor(cwd, options = {}) {
   const summary = result.lines[result.lines.length - 1];
   for (const line of result.lines.slice(0, -1)) console.log(line);
   if (result.untracked.length > 0) {
-    console.log(`Next: commit these files so hooks work in a fresh clone: git add ${commitPaths(result.untracked).map(shellQuote).join(" ")} && git commit -m "Add database guardrails"`);
+    const paths = result.untracked.sort().map(shellQuote).join(" ");
+    console.log(`Next: commit these files so hooks work in a fresh clone: git --literal-pathspecs add -- ${paths} && git --literal-pathspecs commit -m "Add database guardrails" -- ${paths}`);
   }
   if (summary) console.log(summary);
   return result.problems === 0 ? 0 : 1;
@@ -7164,7 +7143,7 @@ var fs8 = __toESM(require("node:fs"));
 var path9 = __toESM(require("node:path"));
 
 // src/version.ts
-var VERSION = true ? "0.2.2" : "0.0.0-dev";
+var VERSION = true ? "0.2.3" : "0.0.0-dev";
 
 // src/init.ts
 var START = "<!-- supabase-guardrails:start -->";

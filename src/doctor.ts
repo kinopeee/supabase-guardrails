@@ -194,10 +194,6 @@ export function inspectProject(cwd: string, options: DoctorOptions = {}): Doctor
   return { lines, problems, untracked: [...new Set(untracked)] };
 }
 
-function commitPaths(files: string[]): string[] {
-  return [...new Set(files.map((file) => file.startsWith(".supabase-guardrails/") ? ".supabase-guardrails" : file))].sort();
-}
-
 function shellQuote(file: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(file) ? file : `'${file.replace(/'/g, `'\\''`)}'`;
 }
@@ -207,7 +203,8 @@ export function runDoctor(cwd: string, options: DoctorOptions = {}): number {
   const summary = result.lines[result.lines.length - 1];
   for (const line of result.lines.slice(0, -1)) console.log(line);
   if (result.untracked.length > 0) {
-    console.log(`Next: commit these files so hooks work in a fresh clone: git add ${commitPaths(result.untracked).map(shellQuote).join(" ")} && git commit -m "Add database guardrails"`);
+    const paths = result.untracked.sort().map(shellQuote).join(" ");
+    console.log(`Next: commit these files so hooks work in a fresh clone: git --literal-pathspecs add -- ${paths} && git --literal-pathspecs commit -m "Add database guardrails" -- ${paths}`);
   }
   if (summary) console.log(summary);
   return result.problems === 0 ? 0 : 1;
