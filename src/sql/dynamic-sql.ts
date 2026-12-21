@@ -540,7 +540,7 @@ function datumOwnerBlocks(def: FunctionDef): Map<number, any> {
       owners.set(index, root);
       return;
     }
-    owners.set(index, blocks.find((b) => (b.lineno ?? 0) > d.lineno!) ?? root);
+    owners.set(index, blocks.find((b) => (b.lineno ?? 0) >= d.lineno!) ?? root);
   });
   return owners;
 }
