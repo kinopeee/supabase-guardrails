@@ -73,3 +73,24 @@ export function patchFiles(command: string, cwd: string): Map<string, string | n
   }
   return files;
 }
+
+/** Worktrees have a .git file. Keep the session directory outside Git. */
+export function codexRoot(cwd: string): string {
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    if (path.dirname(dir) === dir) return cwd;
+  }
+}
+
+/** Codex intercepts standalone heredocs, but compound commands can reach only Bash. */
+export function* shellPatches(command: string) {
+  const header = /(?:^|&&|\|\||;)[ \t]*apply_patch[ \t]+<<[ \t]*(['"]?)(\w+)\1[ \t]*\r?\n/gm;
+  for (const match of command.matchAll(header)) {
+    const start = match.index! + match[0].length;
+    if (!command.startsWith("*** Begin Patch", start)) continue;
+    const end = new RegExp("^" + match[2] + "\r?$", "m").exec(command.slice(start));
+    if (!end) continue;
+    const body = command.slice(start, start + end.index).trimEnd();
+    if (body.endsWith("*** End Patch")) yield { body, prefix: command.slice(0, match.index) };
+  }
+}

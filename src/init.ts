@@ -260,6 +260,7 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
   const tpl = templatesDir();
   const rules = fs.readFileSync(path.join(tpl, "agent-rules.md"), "utf8");
   const done: string[] = [];
+  const hookCommands: string[] = [];
 
   if (!customLauncher && (want("cursor") || want("claude") || want("codex"))) {
     const launcherState = vendorLauncher(cwd, tpl);
@@ -273,6 +274,7 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
   }
 
   if (want("cursor")) {
+    hookCommands.push(`${launcher} hook cursor`);
     if (mergeCursorHooks(path.join(cwd, ".cursor", "hooks.json"), launcher)) done.push(".cursor/hooks.json (agent hooks)");
     const mdc = path.join(cwd, ".cursor", "rules", "supabase-db-safety.mdc");
     if (!fs.existsSync(mdc)) {
@@ -294,6 +296,7 @@ ${rules}`);
     // Codex starts the hook in the session directory, which can be below the Git root.
     const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel)"/.supabase-guardrails/hook.cjs';
     const command = `${codexLauncher} hook codex`;
+    hookCommands.push(command);
     if (!groups.some(group => group.hooks?.some((h: any) => h.command === command))) {
       groups.push({
         matcher: "^(Bash|apply_patch|mcp__.+__(execute_sql|apply_migration))$",
@@ -310,6 +313,7 @@ ${rules}`);
       : launcher.startsWith("node node_modules/")
         ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/')
         : launcher;
+    hookCommands.push(`${claudeLauncher} hook claude`);
     if (mergeClaudeHooks(path.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
@@ -332,10 +336,10 @@ ${rules}`);
     console.log("supabase-guardrails is set up:");
     for (const d of done) console.log(`  + ${d}`);
   }
-  console.log(`\nHooks run: ${launcher} hook ...`);
-  if (vendor) {
-    console.log("The checker is vendored in .supabase-guardrails/. Commit that folder so local hooks work in a fresh clone.");
-  } else if (!customLauncher) {
+  for (const command of hookCommands) console.log(`Hooks run: ${command}`);
+  if (vendor && hookCommands.length) {
+    console.log("Commit .supabase-guardrails/ so hooks work in a fresh clone. Cursor Cloud Agents can run the vendored checker. Codex cloud cannot run local command hooks.");
+  } else if (hookCommands.length && !customLauncher) {
     console.log("Using --no-vendor: hooks need npm install before agents start. Cloud agents often do not run it.");
   }
   if (launcher.includes("npx") || launcher.includes("node_modules/")) {

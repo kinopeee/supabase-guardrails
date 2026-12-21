@@ -2,13 +2,13 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { patchFiles } from "./codex";
+import { codexRoot, patchFiles, shellPatches } from "./codex";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { discoverFiles, findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, migrationDeletion, possibleDirs, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, effectiveCwd, migrationDeletion, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
 export type Dialect = "cursor" | "claude" | "codex";
@@ -86,7 +86,7 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const input = parseMaybeJson(payload.tool_input);
   if (dialect === "codex") {
     if (event !== "PreToolUse") return { kind: "none" };
-    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, root) };
+    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, path.resolve(payload.cwd || process.cwd())) };
     if (tool !== "Bash" && !/^mcp__.+__(execute_sql|apply_migration)$/.test(tool)) return { kind: "none" };
   }
   // A Bash command that exits non-zero fires PostToolUseFailure instead of PostToolUse; it may still have changed files.
@@ -355,9 +355,30 @@ async function checkPatch(files: Map<string, string | null>, root: string): Prom
   for (const [dir, overrides] of groups) {
     const config = configFor(dir, root);
     const sb = toPosix(dir).endsWith("/supabase/migrations") ? findSupabaseRoot(dir, root) : undefined;
-    const sqlFiles = sb ? migrationFiles(sb).filter(file => !files.has(file)) : [];
-    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles: new Set(overrides.keys()) });
-    findings.push(...activeFindings(res.findings).filter(f => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem));
+    const existing = sb ? migrationFiles(sb) : [];
+    const sqlFiles = existing.filter(file => !files.has(file));
+    const onlyFiles = new Set(overrides.keys());
+    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles });
+    const medium: Finding[] = [];
+    for (const f of activeFindings(res.findings)) {
+      if (SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem) findings.push(f);
+      else if (f.severity === "medium") medium.push(f);
+    }
+    if (!medium.length || findings.length) continue;
+
+    // Compare only when a warning could already exist. Fingerprints ignore line numbers.
+    const previous = [...onlyFiles].filter(file => fs.existsSync(file));
+    if (!previous.length) {
+      warnings.push(...medium);
+      continue;
+    }
+    const before = await runCheck({
+      cwd: root, config, onlyFiles,
+      sqlFiles: [...existing, ...previous.filter(file => file.endsWith(".sql"))],
+      otherFiles: previous.filter(file => !file.endsWith(".sql")),
+    });
+    const known = new Set(activeFindings(before.findings).filter(f => f.severity === "medium").map(f => f.fingerprint));
+    warnings.push(...medium.filter(f => !known.has(f.fingerprint)));
   }
   const target = [...files.keys()].map(file => toPosix(path.relative(root, file))).join(", ");
   if (!findings.length && warnings.length) return { phase: "pre", decision: "ask", findings: warnings, target, what: "edit" };
@@ -388,12 +409,35 @@ async function evaluate(action: Action, root: string, payload: any, dialect: Dia
       // Claude Code reports the shell's current directory as the payload's top-level cwd.
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path.isAbsolute(d)) ?? root;
       const config = configFor(cwd, root);
-      const verdict = await analyzeCommand(action.command, cwd, config);
+      const gitRoot = dialect === "codex" && fs.existsSync(path.join(root, ".git")) ? root : undefined;
+      const verdict = await analyzeCommand(action.command, cwd, config, gitRoot);
+      if (dialect === "codex" && verdict.decision !== "deny") {
+        for (const { body, prefix } of shellPatches(action.command)) {
+          try {
+            const patch = await checkPatch(patchFiles(body, effectiveCwd(prefix, cwd)), root);
+            if (patch.decision === "deny") return patch;
+            if (patch.decision === "ask") {
+              verdict.decision = "ask";
+              verdict.findings.push(...patch.findings);
+            }
+          } catch (err) {
+            // A malformed patch must not erase a separate shell finding.
+            process.stderr.write(`supabase-guardrails: skipped shell patch: ${String(err)}\n`);
+          }
+        }
+      }
       // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
       if (dialect === "claude" && verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
       }
-      return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
+      return {
+        phase: "pre",
+        decision: verdict.decision,
+        findings: activeFindings(verdict.findings),
+        target: action.command.slice(0, 120),
+        what: "command",
+        showFile: dialect === "codex" && verdict.findings.some(f => f.line > 0 && f.file.endsWith(".sql")),
+      };
     }
     case "postshell": {
       const before = takeShellSnapshot(payload);
@@ -534,7 +578,10 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
   const userMessage = formatUserMessage(outcome.findings, action);
 
   if (dialect === "codex" && outcome.decision === "ask") {
-    const additionalContext = outcome.findings.map(f => `[${f.ruleId}] ${f.message}\n${f.why}\n${f.fix}`).join("\n\n");
+    const additionalContext = outcome.findings.map(f => {
+      const where = f.line > 0 ? ` ${f.file}:${f.line}` : "";
+      return `[${f.ruleId}]${where} ${f.message}\n${f.why}\n${f.fix}`;
+    }).join("\n\n");
     return {
       stdout: JSON.stringify({ systemMessage: userMessage, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }),
       exitCode: 0,
@@ -596,7 +643,9 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
     event = payload.hook_event_name ?? "";
     const pre = CURSOR_PRE_EVENTS.has(event) || event === "PreToolUse";
     const filePath = parseMaybeJson(payload.tool_input)?.file_path;
-    const root = dialect === "codex" ? path.resolve(payload.cwd || process.cwd()) : projectRoot(payload, typeof filePath === "string" ? filePath : undefined);
+    const root = dialect === "codex"
+      ? codexRoot(path.resolve(payload.cwd || process.cwd()))
+      : projectRoot(payload, typeof filePath === "string" ? filePath : undefined);
     const action = normalize(payload, dialect, root);
     // beforeShellExecution shares tool_use_id with preToolUse but is the only Cursor event that
     // enforces "ask", so it is deduplicated separately.

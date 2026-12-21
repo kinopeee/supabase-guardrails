@@ -29,9 +29,9 @@ npx supabase-guardrails init           # 2. add hooks, rules, CI and the vendore
 - `.github/workflows/supabase-guardrails.yml`
 - `.supabase-guardrails/` with the checker the hooks run
 
-The vendored checker is about 1.9 MB. Commit it. The checker then runs in a fresh clone without `npm install`. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. Right after `init`, files that still need a first commit are grouped into one `Next:` step. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone; there they are failures because the hook files should already be tracked.
+The vendored checker is about 1.9 MB. Commit it. The checker then runs in a fresh clone without `npm install`. [Cursor Cloud Agents](docs/verification.md#confirmed-in-cursor-cloud-agents) ran the vendored checker and blocked unsafe writes. Codex cloud does not run local command hooks. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. Right after `init`, files that still need a first commit are grouped into one `Next:` step. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone; there they are failures because the hook files should already be tracked.
 
-Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
+Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Add `--codex` to install the local Codex hook. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 
 Existing project with many findings? Run `npx supabase-guardrails baseline` once and only new problems will be reported.
 

@@ -511,12 +511,17 @@ it("installs Codex alone once and explains trust in init and doctor", () => {
   const file = path.join(dir, ".codex/hooks.json");
   const existing = { hooks: [{ type: "command", command: "echo hello" }] };
   fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [existing] } }));
-  for (let i = 0; i < 2; i++) expect(cli(["init", "--codex"], dir).stdout).toContain("/hooks");
+  const output = cli(["init", "--codex"], dir).stdout;
+  expect(output).toContain("/hooks");
+  expect(output).toContain("Cursor Cloud Agents");
+  expect(output).toContain("Codex cloud cannot");
+  expect(cli(["init", "--codex"], dir).stdout).toContain("/hooks");
   const hooks = JSON.parse(fs.readFileSync(file, "utf8")).hooks.PreToolUse;
   expect(hooks).toHaveLength(2);
   expect(hooks[0]).toEqual(existing);
   const command = hooks[1].hooks[0].command;
   expect(command).toContain(".supabase-guardrails/hook.cjs hook codex");
+  expect(output.split("\n").filter(line => line.startsWith("Hooks run:"))).toEqual([`Hooks run: ${command}`]);
   const subdir = path.join(dir, "nested");
   fs.mkdirSync(subdir);
   const input = JSON.stringify({ cwd: subdir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "supabase db reset --linked" } });

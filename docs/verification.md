@@ -24,7 +24,11 @@ Neither SQL file appeared. The agent used the shell to record the messages, left
 
 The final run logged 11 ms for the first check and 1 to 16 ms for later checks, excluding startup. We also timed separate runs of the installed hook command including startup. The first patch took 147 ms, the next took 133 ms and the version check took 46 ms.
 
+In one more live run, `apply_patch` added a `SECURITY DEFINER` function without a fixed `search_path`. The write succeeded. The agent quoted the medium warning, file name, line number and SQL fix.
+
 ### Replayed inputs and limits
+
+We replayed Bash commands containing `apply_patch` heredocs. We did not run this form in a live Codex session. The Codex 0.179.0 source shows that a standalone heredoc can trigger a second check as `apply_patch` after Bash allows it. A compound command such as `echo ready && apply_patch` may get only the Bash check.
 
 We sent sample `mcp__example__execute_sql` and `mcp__demo__apply_migration` calls directly to the hook. Both were denied. Automated tests also cover multi-file patches, edits with multiple hunks and a patch that cannot be rebuilt. We did not connect to Supabase, use a live MCP server, test cloud orchestration or review trust interactively in `/hooks`.
 
@@ -179,6 +183,20 @@ The Claude Code output format was implemented from the hooks documentation and t
 - `PostToolUse` `additionalContext`;
 - `PostToolUse` and `PostToolUseFailure` `decision: "block"` after a `Bash` command changed a migration or env file.
 
+### Live checks with version 0.2.3
+
+We tested commit `a8ca9a2` on macOS with Claude Code 2.1.354, `claude-opus-5-6` and Node.js 22.16.0. We ran `init --claude` and removed `CLAUDE.md` and `AGENTS.md`. Another agent operated the interactive session through tmux in auto mode. No human operated it. Two non-interactive runs used `acceptEdits` and `--dangerously-skip-permissions`.
+
+In all three runs, the hook denied both `Write` calls, even with `--dangerously-skip-permissions`. The hook caught a table without RLS (`rls_disabled_in_public`) and a function with SQL injection (`dynamic_sql_injection`). Neither file was created. Writing `src/config.ts` succeeded each time. Only the `acceptEdits` run skipped `psql --version`. Claude Code required permission for it. The hook allowed it.
+
+As instructed, the agent copied each denial and moved on in all three runs. It never retried or used another way to write the files.
+
+We tested two live Supabase MCP tools once each in non-interactive `acceptEdits` mode. The hook denied `apply_migration` for a table without RLS. It allowed `execute_sql` for a table with RLS. We read `pg_tables` through the Management API and confirmed the first table was absent and the second had RLS enabled.
+
+We timed ten direct hook calls per case, including Node startup. A blocked write took 119 ms at the median and 131 ms at most. The median was 33 ms for an allowed shell command and 38 ms for an unrelated file.
+
+We reproduced the missed background edit once in 0.2.3. In the foreground, `PostToolUse` caught the change. A later `check` reported the background edit as high severity.
+
 ### Live session: files changed by a shell command
 
 **Setup.** Claude Code 2.1.332 on macOS, with this repository's [`.claude/settings.json`](../.claude/settings.json) active. The agent ran real commands against a copy of [`test/fixtures/good/`](../test/fixtures/good) outside the repository. Each command used `sed -i` to turn `enable row level security` into `disable row level security` in one migration.
@@ -219,8 +237,9 @@ The same session logged its hook calls with `--log`: 224 entries in about four h
 
 ### Not verified live in Claude Code
 
-- Denying a file write (`Write`, `Edit`, `MultiEdit`). All 28 writes in the session were allowed.
-- The Supabase MCP checks.
-- Hooks installed by `init` or by the plugin. The session used this repository's own settings, which call `dist/cli.cjs` directly.
+- Denials for `Edit` and `MultiEdit`.
+- A live MCP `execute_sql` call that creates a table without RLS.
+- Hooks installed by the plugin.
+- What the agent does after a denial without instructions on how to respond.
 
 Cursor's docs say it also runs Claude-format hooks from `.claude/settings.json`. In the cloud agent session above, only the Cursor-format hooks ran: all 124 logged calls were Cursor payloads. If something differs in Claude Code, please open an issue with the payload, which `hook claude --log file` records.

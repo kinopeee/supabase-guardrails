@@ -6494,6 +6494,23 @@ function patchFiles(command, cwd) {
   }
   return files;
 }
+function codexRoot(cwd) {
+  for (let dir = cwd; ; dir = path7.dirname(dir)) {
+    if (fs6.existsSync(path7.join(dir, ".git"))) return dir;
+    if (path7.dirname(dir) === dir) return cwd;
+  }
+}
+function* shellPatches(command) {
+  const header = /(?:^|&&|\|\||;)[ \t]*apply_patch[ \t]+<<[ \t]*(['"]?)(\w+)\1[ \t]*\r?\n/gm;
+  for (const match of command.matchAll(header)) {
+    const start = match.index + match[0].length;
+    if (!command.startsWith("*** Begin Patch", start)) continue;
+    const end = new RegExp("^" + match[2] + "\r?$", "m").exec(command.slice(start));
+    if (!end) continue;
+    const body = command.slice(start, start + end.index).trimEnd();
+    if (body.endsWith("*** End Patch")) yield { body, prefix: command.slice(0, match.index) };
+  }
+}
 
 // src/report.ts
 var useColor = () => !!process.stdout.isTTY && !process.env.NO_COLOR;
@@ -6750,7 +6767,15 @@ function effectiveCwd(command, cwd) {
   const dirs = visitedDirs(command, cwd);
   return dirs[dirs.length - 1];
 }
-async function analyzeCommand(command, hookCwd, config) {
+function migrationWriteTarget(command, cwd, resolveRelative) {
+  for (const match of command.matchAll(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]+\.sql)/g)) {
+    const target = path8.resolve(cwd, match[1]);
+    if (resolveRelative && /\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(target))) return target;
+    if (/supabase\/migrations\/.+\.sql$/.test(match[1])) return target;
+  }
+  return void 0;
+}
+async function analyzeCommand(command, hookCwd, config, projectRoot2) {
   const findings = [];
   const cmd = command.replace(/\\\n/g, " ");
   const cwd = effectiveCwd(cmd, hookCwd);
@@ -6766,7 +6791,7 @@ async function analyzeCommand(command, hookCwd, config) {
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
     const root = findSupabaseRoot(cwd, path8.parse(cwd).root);
     if (root) {
-      const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
+      const res = await runCheck({ cwd: projectRoot2 ?? cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
       if (blocking.length > 0) {
         const list = blocking.slice(0, 8).map((f) => `  - ${f.file}:${f.line} ${f.ruleId}: ${f.message}`).join("\n");
@@ -6785,14 +6810,25 @@ ${list}`,
   if (deleted) {
     findings.push(migrationDeletion(deleted[0].trim()));
   }
-  const written = cmd.match(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]*supabase\/migrations\/[^\s'";&|]+\.sql)/);
-  if (written) {
-    const target = path8.resolve(cwd, written[1]);
+  const target = migrationWriteTarget(cmd, cwd, !!projectRoot2);
+  if (target) {
     const root = findSupabaseRoot(path8.dirname(target), path8.parse(target).root);
     const sql = extractSql(cmd, cwd).join(";\n");
     if (root && sql.trim()) {
-      const label = path8.relative(cwd, target).split(path8.sep).join("/");
-      findings.push(...await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root }));
+      if (projectRoot2 && path8.dirname(target) === path8.join(root, "supabase", "migrations")) {
+        const res = await runCheck({
+          cwd: projectRoot2,
+          config,
+          sqlFiles: migrationFiles(root),
+          otherFiles: [],
+          overrides: /* @__PURE__ */ new Map([[target, sql]]),
+          onlyFiles: /* @__PURE__ */ new Set([target])
+        });
+        findings.push(...activeFindings(res.findings));
+      } else {
+        const label = toPosix(path8.relative(cwd, target));
+        findings.push(...await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root }));
+      }
     }
   } else if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
     const sql = extractSql(cmd, cwd).join(";\n");
@@ -6842,7 +6878,7 @@ function normalize(payload, dialect, root) {
   const input = parseMaybeJson(payload.tool_input);
   if (dialect === "codex") {
     if (event !== "PreToolUse") return { kind: "none" };
-    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, root) };
+    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, path9.resolve(payload.cwd || process.cwd())) };
     if (tool !== "Bash" && !/^mcp__.+__(execute_sql|apply_migration)$/.test(tool)) return { kind: "none" };
   }
   const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
@@ -7052,9 +7088,30 @@ async function checkPatch(files, root) {
   for (const [dir, overrides] of groups) {
     const config = configFor(dir, root);
     const sb = toPosix(dir).endsWith("/supabase/migrations") ? findSupabaseRoot(dir, root) : void 0;
-    const sqlFiles = sb ? migrationFiles(sb).filter((file) => !files.has(file)) : [];
-    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles: new Set(overrides.keys()) });
-    findings.push(...activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem));
+    const existing = sb ? migrationFiles(sb) : [];
+    const sqlFiles = existing.filter((file) => !files.has(file));
+    const onlyFiles = new Set(overrides.keys());
+    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles });
+    const medium = [];
+    for (const f of activeFindings(res.findings)) {
+      if (SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem) findings.push(f);
+      else if (f.severity === "medium") medium.push(f);
+    }
+    if (!medium.length || findings.length) continue;
+    const previous = [...onlyFiles].filter((file) => fs8.existsSync(file));
+    if (!previous.length) {
+      warnings.push(...medium);
+      continue;
+    }
+    const before = await runCheck({
+      cwd: root,
+      config,
+      onlyFiles,
+      sqlFiles: [...existing, ...previous.filter((file) => file.endsWith(".sql"))],
+      otherFiles: previous.filter((file) => !file.endsWith(".sql"))
+    });
+    const known = new Set(activeFindings(before.findings).filter((f) => f.severity === "medium").map((f) => f.fingerprint));
+    warnings.push(...medium.filter((f) => !known.has(f.fingerprint)));
   }
   const target = [...files.keys()].map((file) => toPosix(path9.relative(root, file))).join(", ");
   if (!findings.length && warnings.length) return { phase: "pre", decision: "ask", findings: warnings, target, what: "edit" };
@@ -7083,11 +7140,34 @@ async function evaluate(action, root, payload, dialect) {
     case "shell": {
       const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path9.isAbsolute(d)) ?? root;
       const config = configFor(cwd, root);
-      const verdict = await analyzeCommand(action.command, cwd, config);
+      const gitRoot = dialect === "codex" && fs8.existsSync(path9.join(root, ".git")) ? root : void 0;
+      const verdict = await analyzeCommand(action.command, cwd, config, gitRoot);
+      if (dialect === "codex" && verdict.decision !== "deny") {
+        for (const { body, prefix } of shellPatches(action.command)) {
+          try {
+            const patch = await checkPatch(patchFiles(body, effectiveCwd(prefix, cwd)), root);
+            if (patch.decision === "deny") return patch;
+            if (patch.decision === "ask") {
+              verdict.decision = "ask";
+              verdict.findings.push(...patch.findings);
+            }
+          } catch (err) {
+            process.stderr.write(`supabase-guardrails: skipped shell patch: ${String(err)}
+`);
+          }
+        }
+      }
       if (dialect === "claude" && verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
       }
-      return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
+      return {
+        phase: "pre",
+        decision: verdict.decision,
+        findings: activeFindings(verdict.findings),
+        target: action.command.slice(0, 120),
+        what: "command",
+        showFile: dialect === "codex" && verdict.findings.some((f) => f.line > 0 && f.file.endsWith(".sql"))
+      };
     }
     case "postshell": {
       const before = takeShellSnapshot(payload);
@@ -7201,9 +7281,12 @@ ${outcome.notice}`;
   const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what, showFile: outcome.showFile });
   const userMessage = formatUserMessage(outcome.findings, action);
   if (dialect === "codex" && outcome.decision === "ask") {
-    const additionalContext = outcome.findings.map((f) => `[${f.ruleId}] ${f.message}
+    const additionalContext = outcome.findings.map((f) => {
+      const where = f.line > 0 ? ` ${f.file}:${f.line}` : "";
+      return `[${f.ruleId}]${where} ${f.message}
 ${f.why}
-${f.fix}`).join("\n\n");
+${f.fix}`;
+    }).join("\n\n");
     return {
       stdout: JSON.stringify({ systemMessage: userMessage, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }),
       exitCode: 0,
@@ -7259,7 +7342,7 @@ async function runHook(stdin, opts = {}) {
     event = payload.hook_event_name ?? "";
     const pre = CURSOR_PRE_EVENTS.has(event) || event === "PreToolUse";
     const filePath = parseMaybeJson(payload.tool_input)?.file_path;
-    const root = dialect === "codex" ? path9.resolve(payload.cwd || process.cwd()) : projectRoot(payload, typeof filePath === "string" ? filePath : void 0);
+    const root = dialect === "codex" ? codexRoot(path9.resolve(payload.cwd || process.cwd())) : projectRoot(payload, typeof filePath === "string" ? filePath : void 0);
     const action = normalize(payload, dialect, root);
     const phase = event === "beforeShellExecution" ? "shell" : pre ? "pre" : "post";
     if (action.kind === "none" || dialect !== "codex" && !claimOnce(payload, phase)) {
@@ -7518,6 +7601,7 @@ function runInit(cwd, flags) {
   const tpl = templatesDir();
   const rules = fs9.readFileSync(path10.join(tpl, "agent-rules.md"), "utf8");
   const done = [];
+  const hookCommands = [];
   if (!customLauncher && (want("cursor") || want("claude") || want("codex"))) {
     const launcherState = vendorLauncher(cwd, tpl);
     if (launcherState !== "unchanged") done.push(`.supabase-guardrails/hook.cjs and version.json (${launcherState})`);
@@ -7529,6 +7613,7 @@ function runInit(cwd, flags) {
     }
   }
   if (want("cursor")) {
+    hookCommands.push(`${launcher} hook cursor`);
     if (mergeCursorHooks(path10.join(cwd, ".cursor", "hooks.json"), launcher)) done.push(".cursor/hooks.json (agent hooks)");
     const mdc = path10.join(cwd, ".cursor", "rules", "supabase-db-safety.mdc");
     if (!fs9.existsSync(mdc)) {
@@ -7549,6 +7634,7 @@ ${rules}`);
     const groups = current.hooks.PreToolUse ??= [];
     const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel)"/.supabase-guardrails/hook.cjs';
     const command = `${codexLauncher} hook codex`;
+    hookCommands.push(command);
     if (!groups.some((group) => group.hooks?.some((h) => h.command === command))) {
       groups.push({
         matcher: "^(Bash|apply_patch|mcp__.+__(execute_sql|apply_migration))$",
@@ -7560,6 +7646,7 @@ ${rules}`);
   }
   if (want("claude")) {
     const claudeLauncher = launcher.startsWith("node .supabase-guardrails/") ? launcher.replace("node .supabase-guardrails/", 'node "$CLAUDE_PROJECT_DIR"/.supabase-guardrails/') : launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
+    hookCommands.push(`${claudeLauncher} hook claude`);
     if (mergeClaudeHooks(path10.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
@@ -7581,11 +7668,10 @@ ${rules}`);
     console.log("supabase-guardrails is set up:");
     for (const d of done) console.log(`  + ${d}`);
   }
-  console.log(`
-Hooks run: ${launcher} hook ...`);
-  if (vendor) {
-    console.log("The checker is vendored in .supabase-guardrails/. Commit that folder so local hooks work in a fresh clone.");
-  } else if (!customLauncher) {
+  for (const command of hookCommands) console.log(`Hooks run: ${command}`);
+  if (vendor && hookCommands.length) {
+    console.log("Commit .supabase-guardrails/ so hooks work in a fresh clone. Cursor Cloud Agents can run the vendored checker. Codex cloud cannot run local command hooks.");
+  } else if (hookCommands.length && !customLauncher) {
     console.log("Using --no-vendor: hooks need npm install before agents start. Cloud agents often do not run it.");
   }
   if (launcher.includes("npx") || launcher.includes("node_modules/")) {
