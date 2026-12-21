@@ -131,9 +131,11 @@ function isOursCommand(command: unknown): boolean {
   return String(command ?? "").includes("supabase-guardrails");
 }
 
-function projectVendoredTarget(prefix: string): boolean {
+function projectVendoredTarget(prefix: string, cwd: string): boolean {
   const target = /^\s*node\s+(\S+)\s*$/.exec(prefix)?.[1]?.replace(/["']/g, "");
   if (!target) return false;
+  const projectChecker = path.resolve(cwd, ".supabase-guardrails", "cli.cjs");
+  if (path.isAbsolute(target)) return path.resolve(target) === projectChecker;
   let rootedByProjectVar = false;
   let normalized = target.replace(/^\$\{?(?:CLAUDE_PROJECT_DIR|CURSOR_PROJECT_DIR)\}?/, () => {
     rootedByProjectVar = true;
@@ -144,18 +146,19 @@ function projectVendoredTarget(prefix: string): boolean {
 }
 
 /** Replace standalone launchers written by older releases, keeping the hook arguments. Compound shell commands are user-customized and left untouched. */
-function upgradeLegacyLauncher(command: string, launcher: string): string {
+function upgradeLegacyLauncher(command: string, launcher: string, cwd: string): string {
   const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
   if (hookAt < 0) return command;
   const prefix = command.slice(0, hookAt);
   const legacyNodeModules = /^\s*node\s+(?:"[^"]*node_modules\/supabase-guardrails\/dist\/cli\.cjs"|'[^']*node_modules\/supabase-guardrails\/dist\/cli\.cjs'|\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)\s*$/.test(prefix);
-  const directVendored = projectVendoredTarget(prefix);
+  const directVendored = projectVendoredTarget(prefix, cwd);
   const legacyNpx = /^\s*npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*\s*$/.test(prefix);
   if (!legacyNodeModules && !directVendored && !legacyNpx) return command;
   return `${launcher} ${command.slice(hookAt)}`;
 }
 
 function mergeCursorHooks(file: string, launcher: string): boolean {
+  const cwd = path.dirname(path.dirname(file));
   const current = readJson(file);
   const wanted = cursorHooksConfig(launcher);
   current.version ??= 1;
@@ -167,7 +170,7 @@ function mergeCursorHooks(file: string, launcher: string): boolean {
     for (const h of list) {
       if (!isOursCommand(h.command)) continue;
       found = true;
-      const next = upgradeLegacyLauncher(String(h.command), launcher);
+      const next = upgradeLegacyLauncher(String(h.command), launcher, cwd);
       if (next !== h.command) {
         h.command = next;
         changed = true;
@@ -185,6 +188,7 @@ function mergeCursorHooks(file: string, launcher: string): boolean {
 const OLD_CLAUDE_MATCHERS: Record<string, string[]> = { PostToolUse: ["Write|Edit|MultiEdit"] };
 
 function mergeClaudeHooks(file: string, launcher: string): boolean {
+  const cwd = path.dirname(path.dirname(file));
   const current = readJson(file);
   const wanted = claudeHooksConfig(launcher);
   current.hooks ??= {};
@@ -198,7 +202,7 @@ function mergeClaudeHooks(file: string, launcher: string): boolean {
       for (const m of ours) {
         for (const h of m.hooks ?? []) {
           if (!isOurs(h)) continue;
-          const next = upgradeLegacyLauncher(String(h.command), launcher);
+          const next = upgradeLegacyLauncher(String(h.command), launcher, cwd);
           if (next !== h.command) {
             h.command = next;
             changed = true;

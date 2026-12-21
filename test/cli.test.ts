@@ -399,6 +399,19 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(command).toBe(original);
   });
 
+  it("--no-vendor moves an absolute project vendored checker hook back to the launcher", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    const settings = path.join(dir, ".cursor", "hooks.json");
+    const hooks = JSON.parse(fs.readFileSync(settings, "utf8"));
+    hooks.hooks.preToolUse[0].command = `node ${path.join(dir, ".supabase-guardrails", "cli.cjs")} hook cursor`;
+    fs.writeFileSync(settings, JSON.stringify(hooks));
+    expect(cli(["init", "--cursor", "--no-vendor"], dir).code).toBe(0);
+    const command = JSON.parse(fs.readFileSync(settings, "utf8")).hooks.preToolUse[0].command;
+    expect(command).toBe("node .supabase-guardrails/hook.cjs hook cursor");
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(false);
+  });
+
   it("doctor reports an untracked direct node launcher", () => {
     const dir = copyFixture("good");
     fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });

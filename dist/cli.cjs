@@ -508,15 +508,15 @@ var require_libpg_query = __commonJS({
           }
           return parts;
         }, normalize: (path11) => {
-          var isAbsolute3 = PATH.isAbs(path11), trailingSlash = path11.slice(-1) === "/";
-          path11 = PATH.normalizeArray(path11.split("/").filter((p) => !!p), !isAbsolute3).join("/");
-          if (!path11 && !isAbsolute3) {
+          var isAbsolute4 = PATH.isAbs(path11), trailingSlash = path11.slice(-1) === "/";
+          path11 = PATH.normalizeArray(path11.split("/").filter((p) => !!p), !isAbsolute4).join("/");
+          if (!path11 && !isAbsolute4) {
             path11 = ".";
           }
           if (path11 && trailingSlash) {
             path11 += "/";
           }
-          return (isAbsolute3 ? "/" : "") + path11;
+          return (isAbsolute4 ? "/" : "") + path11;
         }, dirname: (path11) => {
           var result = PATH.splitPath(path11), root = result[0], dir = result[1];
           if (!root && !dir) {
@@ -6885,9 +6885,11 @@ function gitignoreIgnoresVendor(cwd) {
 function isOursCommand(command) {
   return String(command ?? "").includes("supabase-guardrails");
 }
-function projectVendoredTarget(prefix) {
+function projectVendoredTarget(prefix, cwd) {
   const target = /^\s*node\s+(\S+)\s*$/.exec(prefix)?.[1]?.replace(/["']/g, "");
   if (!target) return false;
+  const projectChecker = path9.resolve(cwd, ".supabase-guardrails", "cli.cjs");
+  if (path9.isAbsolute(target)) return path9.resolve(target) === projectChecker;
   let rootedByProjectVar = false;
   let normalized = target.replace(/^\$\{?(?:CLAUDE_PROJECT_DIR|CURSOR_PROJECT_DIR)\}?/, () => {
     rootedByProjectVar = true;
@@ -6896,17 +6898,18 @@ function projectVendoredTarget(prefix) {
   if (rootedByProjectVar) normalized = normalized.replace(/^\//, "");
   return normalized === ".supabase-guardrails/cli.cjs" || normalized === "./.supabase-guardrails/cli.cjs";
 }
-function upgradeLegacyLauncher(command, launcher) {
+function upgradeLegacyLauncher(command, launcher, cwd) {
   const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
   if (hookAt < 0) return command;
   const prefix = command.slice(0, hookAt);
   const legacyNodeModules = /^\s*node\s+(?:"[^"]*node_modules\/supabase-guardrails\/dist\/cli\.cjs"|'[^']*node_modules\/supabase-guardrails\/dist\/cli\.cjs'|\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)\s*$/.test(prefix);
-  const directVendored = projectVendoredTarget(prefix);
+  const directVendored = projectVendoredTarget(prefix, cwd);
   const legacyNpx = /^\s*npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*\s*$/.test(prefix);
   if (!legacyNodeModules && !directVendored && !legacyNpx) return command;
   return `${launcher} ${command.slice(hookAt)}`;
 }
 function mergeCursorHooks(file, launcher) {
+  const cwd = path9.dirname(path9.dirname(file));
   const current = readJson2(file);
   const wanted = cursorHooksConfig(launcher);
   current.version ??= 1;
@@ -6918,7 +6921,7 @@ function mergeCursorHooks(file, launcher) {
     for (const h of list) {
       if (!isOursCommand(h.command)) continue;
       found = true;
-      const next = upgradeLegacyLauncher(String(h.command), launcher);
+      const next = upgradeLegacyLauncher(String(h.command), launcher, cwd);
       if (next !== h.command) {
         h.command = next;
         changed = true;
@@ -6933,6 +6936,7 @@ function mergeCursorHooks(file, launcher) {
 }
 var OLD_CLAUDE_MATCHERS = { PostToolUse: ["Write|Edit|MultiEdit"] };
 function mergeClaudeHooks(file, launcher) {
+  const cwd = path9.dirname(path9.dirname(file));
   const current = readJson2(file);
   const wanted = claudeHooksConfig(launcher);
   current.hooks ??= {};
@@ -6945,7 +6949,7 @@ function mergeClaudeHooks(file, launcher) {
       for (const m of ours) {
         for (const h of m.hooks ?? []) {
           if (!isOurs(h)) continue;
-          const next = upgradeLegacyLauncher(String(h.command), launcher);
+          const next = upgradeLegacyLauncher(String(h.command), launcher, cwd);
           if (next !== h.command) {
             h.command = next;
             changed = true;
