@@ -44,6 +44,7 @@ interface ParamInfo {
   signatureType: string;
   textLike: boolean;
   safeType: boolean;
+  hasDefault: boolean;
 }
 
 interface FunctionDef {
@@ -284,7 +285,10 @@ function argumentTypeScore(actual: string, expected: string): number {
 }
 
 function resolveOverload<T extends { params: ParamInfo[] }>(defs: T[] | undefined, args: any[], env: Env): T | undefined {
-  const sameArity = (defs ?? []).filter((def) => def.params.length === args.length);
+  const sameArity = (defs ?? []).filter((def) => {
+    const required = def.params.filter((p) => !p.hasDefault).length;
+    return args.length >= required && args.length <= def.params.length;
+  });
   if (sameArity.length === 0) return undefined;
   const scored = sameArity.map((def) => {
     let score = 0;
@@ -314,11 +318,13 @@ function resolveNamedFunction<T extends { q: QualifiedName; params: ParamInfo[] 
   if (searchPath !== undefined) {
     for (const schema of searchPath) {
       if (!schema || schema === "$user") continue;
-      if (functions.has(`${schema}.${name}`)) return inSchema(schema);
+      const found = inSchema(schema);
+      if (found) return found;
     }
     return undefined;
   }
-  if (functions.has(`public.${name}`)) return inSchema("public");
+  const publicMatch = inSchema("public");
+  if (publicMatch) return publicMatch;
   const matches: T[] = [];
   for (const [k, defs] of functions) {
     if (!k.endsWith(`.${name}`)) continue;
@@ -348,7 +354,7 @@ function evalSqlFunction(def: SqlFunctionDef, args: any[], env: Env): ValueInfo 
   });
   evaluatingSqlFunctions.add(id);
   const previousSearchPath = activeSqlSearchPath;
-  activeSqlSearchPath = def.searchPath;
+  activeSqlSearchPath = def.searchPath ?? previousSearchPath;
   try {
     return evalNode(target, fnEnv);
   } finally {
@@ -1235,7 +1241,7 @@ function inputParams(node: any): ParamInfo[] {
     const typeName = typeNameFromTypeName(p.argType);
     const signatureType = `${normalizedType(typeName)}${p.argType?.arrayBounds?.length ? "[]" : ""}`;
     const name = (p.name ?? `$${position}`).toLowerCase();
-    out.push({ name, position, typeName, signatureType, textLike: isTextType(typeName), safeType: isSafeType(typeName) });
+    out.push({ name, position, typeName, signatureType, textLike: isTextType(typeName), safeType: isSafeType(typeName), hasDefault: p.defexpr !== undefined });
   }
   return out;
 }

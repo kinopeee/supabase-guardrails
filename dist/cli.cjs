@@ -4214,7 +4214,10 @@ function argumentTypeScore(actual, expected) {
   return 2;
 }
 function resolveOverload(defs, args, env) {
-  const sameArity = (defs ?? []).filter((def) => def.params.length === args.length);
+  const sameArity = (defs ?? []).filter((def) => {
+    const required = def.params.filter((p) => !p.hasDefault).length;
+    return args.length >= required && args.length <= def.params.length;
+  });
   if (sameArity.length === 0) return void 0;
   const scored = sameArity.map((def) => {
     let score = 0;
@@ -4237,11 +4240,13 @@ function resolveNamedFunction(functions, parts, args, env, searchPath) {
   if (searchPath !== void 0) {
     for (const schema of searchPath) {
       if (!schema || schema === "$user") continue;
-      if (functions.has(`${schema}.${name}`)) return inSchema(schema);
+      const found = inSchema(schema);
+      if (found) return found;
     }
     return void 0;
   }
-  if (functions.has(`public.${name}`)) return inSchema("public");
+  const publicMatch = inSchema("public");
+  if (publicMatch) return publicMatch;
   const matches = [];
   for (const [k, defs] of functions) {
     if (!k.endsWith(`.${name}`)) continue;
@@ -4268,7 +4273,7 @@ function evalSqlFunction(def, args, env) {
   });
   evaluatingSqlFunctions.add(id);
   const previousSearchPath = activeSqlSearchPath;
-  activeSqlSearchPath = def.searchPath;
+  activeSqlSearchPath = def.searchPath ?? previousSearchPath;
   try {
     return evalNode(target, fnEnv);
   } finally {
@@ -5072,7 +5077,7 @@ function inputParams(node) {
     const typeName = typeNameFromTypeName(p.argType);
     const signatureType = `${normalizedType(typeName)}${p.argType?.arrayBounds?.length ? "[]" : ""}`;
     const name = (p.name ?? `$${position}`).toLowerCase();
-    out.push({ name, position, typeName, signatureType, textLike: isTextType(typeName), safeType: isSafeType(typeName) });
+    out.push({ name, position, typeName, signatureType, textLike: isTextType(typeName), safeType: isSafeType(typeName), hasDefault: p.defexpr !== void 0 });
   }
   return out;
 }

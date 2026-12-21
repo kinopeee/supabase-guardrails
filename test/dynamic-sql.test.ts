@@ -1180,6 +1180,137 @@ $$;
     expect(findings.some((f) => f.file.endsWith("multi_statement_caller.sql"))).toBe(false);
   });
 
+  it("matches a dangerous helper when optional arguments are omitted", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_defaulted_helper.sql",
+        content: `create or replace function public.run_sql_text(p_sql text, p_limit integer default 1)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_defaulted_caller.sql",
+        content: `create or replace function public.defaulted_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || p_name);
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("defaulted_caller.sql"))?.severity).toBe("high");
+  });
+
+  it("continues down the search path when an earlier overload does not match", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_overload_path.sql",
+        content: `create schema if not exists private;
+
+create or replace function private.clean_input(p_input integer)
+returns integer
+language sql
+as $$ select p_input $$;
+
+create or replace function public.clean_input(p_input text)
+returns text
+language sql
+as $$ select p_input $$;
+
+create or replace function public.run_sql_text(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_overload_path_caller.sql",
+        content: `create or replace function public.overload_path_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = private, public
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || clean_input(p_name));
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("overload_path_caller.sql"))?.severity).toBe("high");
+  });
+
+  it("inherits the active search path in an unpinned nested SQL helper", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_nested_path.sql",
+        content: `create schema if not exists private;
+
+create or replace function public.clean_input(p_input text)
+returns text
+language sql
+as $$ select quote_ident(p_input) $$;
+
+create or replace function private.clean_input(p_input text)
+returns text
+language sql
+as $$ select p_input $$;
+
+create or replace function private.wrap_input(p_input text)
+returns text
+language sql
+as $$ select clean_input(p_input) $$;
+
+create or replace function public.run_sql_text(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_nested_path_caller.sql",
+        content: `create or replace function public.nested_path_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = private
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || private.wrap_input(p_name));
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("nested_path_caller.sql"))?.severity).toBe("high");
+  });
+
   it("matches fix examples to the parameter position", () => {
     const analyzeFragment = (template: string) => analyze([
       {
