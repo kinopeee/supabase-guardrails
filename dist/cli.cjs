@@ -4795,14 +4795,19 @@ function scanHelpersInAst(ast, env, ctx, lineno) {
     if (k !== "FuncCall") return void 0;
     const parts = nameList(v.funcname).map((x) => x.toLowerCase());
     const matches = resolveFunctions(parts, v.args ?? [], env, ctx.def.searchPath);
-    if (!matches.some((m) => m.executor?.dangerousParams.size)) return void 0;
+    const indexes = /* @__PURE__ */ new Set();
+    for (const match of matches) {
+      for (const index of match.executor?.dangerousParams ?? []) indexes.add(index);
+    }
+    if (!indexes.size) return void 0;
     const usedIndexes = [];
     const sources = /* @__PURE__ */ new Set();
     const highTargets = /* @__PURE__ */ new Set();
     const params = ctx.def.params;
-    for (const [index, arg] of (v.args ?? []).entries()) {
+    for (const index of indexes) {
+      const arg = v.args?.[index];
+      if (!arg) continue;
       const targets = matches.filter((m) => m.executor?.dangerousParams.has(index));
-      if (!targets.length) continue;
       const value = evalNode(arg, env);
       if (value.risk === "safe") continue;
       usedIndexes.push(index);

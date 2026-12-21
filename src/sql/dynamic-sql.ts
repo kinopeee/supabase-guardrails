@@ -941,16 +941,22 @@ function scanHelpersInAst(ast: any, env: Env, ctx: Ctx, lineno: number): void {
     if (k !== "FuncCall") return undefined;
     const parts = nameList(v.funcname).map((x) => x.toLowerCase());
     const matches = resolveFunctions(parts, v.args ?? [], env, ctx.def.searchPath);
-    if (!matches.some((m) => m.executor?.dangerousParams.size)) return undefined;
+    // Baseline anchors use the order in which the executor first used each parameter.
+    const indexes = new Set<number>();
+    for (const match of matches) {
+      for (const index of match.executor?.dangerousParams ?? []) indexes.add(index);
+    }
+    if (!indexes.size) return undefined;
 
     // Evaluate each argument once. Every possible target must execute unsafe input to block.
     const usedIndexes: number[] = [];
     const sources = new Set<string>();
     const highTargets = new Set<RegisteredFunction>();
     const params = ctx.def.params;
-    for (const [index, arg] of (v.args ?? []).entries()) {
+    for (const index of indexes) {
+      const arg = v.args?.[index];
+      if (!arg) continue;
       const targets = matches.filter((m) => m.executor?.dangerousParams.has(index));
-      if (!targets.length) continue;
       const value = evalNode(arg, env);
       if (value.risk === "safe") continue;
       usedIndexes.push(index);
