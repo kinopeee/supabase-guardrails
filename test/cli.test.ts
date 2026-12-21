@@ -195,7 +195,10 @@ describe("init", () => {
     expect(cli(["init"], dir).code).toBe(0);
     const vendored = path.join(dir, ".supabase-guardrails", "cli.cjs");
     fs.writeFileSync(vendored, "old version");
-    expect(cli(["init"], dir).code).toBe(0);
+    commitAll(dir);
+    const updated = cli(["init"], dir);
+    expect(updated.code).toBe(0);
+    expect(updated.stdout).toContain('commit -m "Add database guardrails" -- .supabase-guardrails/cli.cjs');
     expect(fs.readFileSync(vendored)).toEqual(fs.readFileSync(CLI));
   });
 
