@@ -4426,15 +4426,39 @@ function fixText(params) {
     `end;`
   ].join("\n");
 }
+function blockStarts(def) {
+  const blocks = [];
+  walk(def.pl?.action, (k, v) => {
+    if (k === "PLpgSQL_stmt_block") blocks.push(v);
+    return void 0;
+  });
+  return blocks.sort((a, b) => (a.lineno ?? 0) - (b.lineno ?? 0));
+}
+function datumOwnerBlocks(def) {
+  const root = def.pl?.action?.PLpgSQL_stmt_block;
+  const blocks = blockStarts(def);
+  const owners = /* @__PURE__ */ new Map();
+  def.datums.forEach((d, index) => {
+    if (d.lineno === void 0) {
+      owners.set(index, root);
+      return;
+    }
+    owners.set(index, blocks.find((b) => (b.lineno ?? 0) > d.lineno) ?? root);
+  });
+  return owners;
+}
 function hasShadowedVariableRef(expr, ctx) {
   const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
   const parseMode = expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode;
   const ast = parseExpression(parseMode === 3 ? stripAssignment(text) : text, parseMode === 0);
+  const owners = datumOwnerBlocks(ctx.def);
   let shadowed = false;
   walk(ast, (k, v) => {
     if (k !== "ColumnRef") return void 0;
     const name = columnName(v);
-    if (name && ctx.def.datums.filter((d) => d.refname === name).length > 1) shadowed = true;
+    if (!name) return void 0;
+    const indexes = ctx.def.datums.map((d, index) => d.refname === name ? index : -1).filter((index) => index >= 0);
+    if (indexes.length > 1 && indexes.slice(1).some((index) => ctx.blockStack.includes(owners.get(index)))) shadowed = true;
     return void 0;
   });
   return shadowed;
@@ -4619,17 +4643,22 @@ function processStmt(obj, inputEnv, ctx) {
   const lineno = stmt?.lineno ?? 1;
   switch (kind) {
     case "PLpgSQL_stmt_block": {
-      let result = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
-      const exceptions = stmt.exceptions?.PLpgSQL_exception_block?.exc_list ?? [];
-      for (const item of exceptions) {
-        const exception = item.PLpgSQL_exception ?? item;
-        const handled = processList(exception.action ?? [], copyEnv(result.env), ctx);
-        result = {
-          env: mergeBranches(inputEnv, [result, handled]),
-          written: /* @__PURE__ */ new Set([...result.written, ...handled.written])
-        };
+      ctx.blockStack.push(stmt);
+      try {
+        let result = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
+        const exceptions = stmt.exceptions?.PLpgSQL_exception_block?.exc_list ?? [];
+        for (const item of exceptions) {
+          const exception = item.PLpgSQL_exception ?? item;
+          const handled = processList(exception.action ?? [], copyEnv(result.env), ctx);
+          result = {
+            env: mergeBranches(inputEnv, [result, handled]),
+            written: /* @__PURE__ */ new Set([...result.written, ...handled.written])
+          };
+        }
+        return result;
+      } finally {
+        ctx.blockStack.pop();
       }
-      return result;
     }
     case "PLpgSQL_stmt_assign": {
       scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
@@ -4794,11 +4823,11 @@ function buildEnv(def) {
 function analyzeOne(def, helperRegistry) {
   const findings = [];
   const env = buildEnv(def);
-  const ctx = { def, findings, helperRegistry, helperReports: /* @__PURE__ */ new Set() };
+  const action = def.pl?.action?.PLpgSQL_stmt_block;
+  const ctx = { def, findings, helperRegistry, helperReports: /* @__PURE__ */ new Set(), blockStack: action ? [action] : [] };
   for (const d of def.datums) {
     if (d.defaultVal) scanPlExpr(d.defaultVal, env, ctx, d.lineno ?? 1);
   }
-  const action = def.pl?.action?.PLpgSQL_stmt_block;
   if (action) processList(action.body ?? [], env, ctx);
   return findings;
 }

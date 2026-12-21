@@ -855,6 +855,33 @@ $$;
     expect(findings.map((f) => f.severity)).toEqual(["medium"]);
   });
 
+  it("does not downgrade outer SQL because of an out-of-scope local", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_shadow_outer.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text;
+begin
+  v_sql := 'select ' || p_input;
+  declare v_sql text;
+  begin
+    v_sql := 'select fixed';
+  end;
+  execute v_sql;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.map((f) => f.severity)).toEqual(["high"]);
+  });
+
   it("matches an executor helper and caller across migration files", () => {
     const findings = analyze([
       {
