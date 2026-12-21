@@ -131,6 +131,22 @@ begin
 end;
 $$;`,
   },
+  dynamic_sql_injection: {
+    kind: "sql",
+    bad: `create function public.find_notes(p_title text) returns setof public.notes
+language plpgsql security definer set search_path = '' as $$
+begin
+  return query execute 'select * from public.notes where title = ''' || p_title || '''';
+end;
+$$;`,
+    good: `create function public.find_notes(p_title text) returns setof public.notes
+language plpgsql security definer set search_path = '' as $$
+begin
+  return query execute 'select * from public.notes where title = $1' using p_title;
+end;
+$$;`,
+    note: "Use USING for values. Use format %I only for table or column names, and prefer choosing sort fragments from fixed allowed strings.",
+  },
   drop_table: {
     kind: "sql",
     bad: `drop table public.orders;`,

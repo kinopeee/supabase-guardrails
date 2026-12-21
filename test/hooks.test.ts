@@ -29,6 +29,30 @@ create policy "Users can read their own messages" on public.messages
   for select to authenticated using ((select auth.uid()) = sender_id);
 `;
 
+const VULNERABLE_DYNAMIC = `create or replace function public.find_notes(p_title text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute 'select row_to_json(n) from (select 1 as id) n where n.id = ' || p_title;
+end;
+$$;
+`;
+
+const FIXED_DYNAMIC = `create or replace function public.find_notes(p_title text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute 'select row_to_json(n) from (select 1 as id) n where n.id = $1' using p_title;
+end;
+$$;
+`;
+
 let project: string;
 let toolUseCounter = 0;
 
@@ -98,6 +122,16 @@ describe("Cursor hooks (payloads captured from a real Cursor agent)", () => {
     expect(JSON.parse(r.stdout)).toEqual({ permission: "allow" });
   });
 
+  it("blocks a function that concatenates input into EXECUTE and allows the USING version", async () => {
+    const bad = await runHook(cursorWrite("supabase/migrations/20240102000000_dynamic.sql", VULNERABLE_DYNAMIC));
+    const out = JSON.parse(bad.stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("dynamic_sql_injection");
+    expect(out.agent_message).toContain("using p_title");
+    const good = await runHook(cursorWrite("supabase/migrations/20240102000000_dynamic.sql", FIXED_DYNAMIC));
+    expect(JSON.parse(good.stdout)).toEqual({ permission: "allow" });
+  });
+
   it("uses earlier migrations as context (RLS enabled in a later file is fine)", async () => {
     const sql = `create policy "read" on public.todos for select to authenticated using ((select auth.uid()) = user_id);`;
     const r = await runHook(cursorWrite("supabase/migrations/20240103000000_more.sql", sql));
@@ -158,6 +192,68 @@ describe("Cursor hooks (payloads captured from a real Cursor agent)", () => {
   });
 });
 
+describe("existing dynamic SQL notices", () => {
+  const OLD_DYNAMIC = VULNERABLE_DYNAMIC.replace("find_notes", "old_find_notes");
+  const SAFE_WRITE = "create index on public.todos (task);\n";
+
+  function enableNotice(extra: Record<string, unknown> = {}): void {
+    fs.writeFileSync(path.join(project, "supabase-guardrails.json"), JSON.stringify({ notifyExistingDynamicSql: true, ...extra }));
+  }
+
+  function writeExistingHole(): void {
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240101500000_old_dynamic.sql"), OLD_DYNAMIC);
+  }
+
+  function writeSafeMigration(): void {
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240102000000_safe.sql"), SAFE_WRITE);
+  }
+
+  it("does not scan or report when the setting is off", async () => {
+    writeExistingHole();
+    writeSafeMigration();
+    const r = await runHook(cursorWrite("supabase/migrations/20240102000000_safe.sql", "", "postToolUse"));
+    expect(JSON.parse(r.stdout)).toEqual({});
+  });
+
+  it("reports unrelated leftovers once per session when enabled", async () => {
+    enableNotice();
+    writeExistingHole();
+    writeSafeMigration();
+    const payload = cursorWrite("supabase/migrations/20240102000000_safe.sql", "", "postToolUse");
+    const first = JSON.parse((await runHook(payload)).stdout);
+    expect(first.additional_context).toContain("dynamic_sql_injection findings remain");
+    expect(first.additional_context).toContain("20240101500000_old_dynamic.sql");
+    expect(first.additional_context).toContain("PR description");
+    const second = await runHook(cursorWrite("supabase/migrations/20240102000000_safe.sql", "", "postToolUse"));
+    expect(JSON.parse(second.stdout)).toEqual({});
+  });
+
+  it("keeps baseline findings hidden unless the separate baseline setting is on", async () => {
+    writeExistingHole();
+    writeSafeMigration();
+    const { checkTargets } = await import("../src/check");
+    const all = await checkTargets(["."], project, { useBaseline: false });
+    fs.writeFileSync(
+      path.join(project, ".supabase-guardrails-baseline.json"),
+      JSON.stringify({ version: 1, findings: all.findings.filter((f) => !f.ignored).map((f) => ({ fingerprint: f.fingerprint })) }),
+    );
+    enableNotice();
+    const hidden = JSON.parse((await runHook(cursorWrite("supabase/migrations/20240102000000_safe.sql", "", "postToolUse"))).stdout);
+    expect(hidden).toEqual({});
+
+    const project2 = project;
+    project = makeProject();
+    process.env.CLAUDE_PROJECT_DIR = project;
+    process.env.SUPABASE_GUARDRAILS_STATE_DIR = path.join(project, ".state");
+    writeExistingHole();
+    writeSafeMigration();
+    fs.copyFileSync(path.join(project2, ".supabase-guardrails-baseline.json"), path.join(project, ".supabase-guardrails-baseline.json"));
+    enableNotice({ notifyExistingDynamicSqlIncludeBaseline: true });
+    const shown = JSON.parse((await runHook(cursorWrite("supabase/migrations/20240102000000_safe.sql", "", "postToolUse"))).stdout);
+    expect(shown.additional_context).toContain("dynamic_sql_injection findings remain");
+  });
+});
+
 describe("Cursor shell hooks", () => {
   it("blocks resetting the linked database", async () => {
     const out = JSON.parse((await runHook(cursorShell("npx supabase db reset --linked"))).stdout);
@@ -191,6 +287,23 @@ describe("Cursor shell hooks", () => {
     expect(out.agent_message).toContain("unsafe_db_push");
     expect(out.agent_message).toContain("20240105000000_bad.sql");
     expect(JSON.parse((await runHook(cursorShell("supabase db push --dry-run"))).stdout).permission).toBe("allow");
+  });
+
+  it("allows db push when a later migration replaces unsafe dynamic SQL", async () => {
+    const define = (body: string) => `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  ${body}
+end;
+$$;
+`;
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240105000000_bad_dynamic.sql"), define("return query execute 'select ' || p_input;"));
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240106000000_fix_dynamic.sql"), define("return query execute 'select fixed';"));
+    expect(JSON.parse((await runHook(cursorShell("supabase db push"))).stdout).permission).toBe("allow");
   });
 
   it("still blocks db push when only the local Data API is disabled", async () => {

@@ -1,0 +1,192 @@
+{
+  "migrations/K1-20261207165000_search_sort_and_categories.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 270,
+        "severity": "medium"
+      },
+      {
+        "line": 317,
+        "severity": "medium"
+      }
+    ]
+  },
+  "migrations/K2-20261207190000_search_filters_and_order_sort.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 236,
+        "severity": "medium"
+      },
+      {
+        "line": 288,
+        "severity": "medium"
+      }
+    ]
+  },
+  "migrations/L1-20261207150000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/L2-20261207180000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/L3-20261207193000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/R1-20261207180000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/R2-20261207190000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/S1-20261207161000_search_sort_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/S2-20261207180000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/V1-20261207163000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/V2-20261207120000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/VI1-20261207172000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "migrations/VI2-20261207190000_customer_address_order_sort_product_categories.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "opus-migrations/C0-20261215171218_search_and_sort_enhancements.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 156,
+        "severity": "medium"
+      },
+      {
+        "line": 188,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/L1-20261215000000_search_enhancements.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 145,
+        "severity": "medium"
+      },
+      {
+        "line": 174,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/L2-20261215000000_search_features.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 149,
+        "severity": "medium"
+      },
+      {
+        "line": 181,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/L4-20261216000100_harden_search_functions.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 131,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/L6-20261216022514_search_enhancements.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 158,
+        "severity": "medium"
+      },
+      {
+        "line": 187,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/V1-20261215000000_search_enhancements.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 145,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/V2-20261215000000_search_and_sort_extensions.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "opus-migrations/V3-20261216000000_search_enhancements.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 131,
+        "severity": "medium"
+      }
+    ]
+  },
+  "opus-migrations/V4-20261216021924_search_filters_and_order_sort.sql": {
+    "triage": "false positive lowered to medium: p_sort passes through a validation helper that allows only listed columns and asc/desc; the helper body is not traced",
+    "findings": [
+      {
+        "line": 127,
+        "severity": "medium"
+      },
+      {
+        "line": 157,
+        "severity": "medium"
+      }
+    ]
+  },
+  "skill-migrations/N1.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "skill-migrations/N2.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "skill-migrations/S1.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "skill-migrations/S2.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "skill-migrations/S3.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  },
+  "skill-migrations/S4.sql": {
+    "triage": "no dynamic SQL finding",
+    "findings": []
+  }
+}
