@@ -46,7 +46,22 @@ The replay is also a test ([`test/demo.test.ts`](../test/demo.test.ts)).
 
 Both wrote RLS-correct SQL on their own. The second added a `select` policy instead of disabling RLS. The hooks checked and allowed those writes. The guardrail matters for the cases where the model doesn't get it right, and it costs little when the model does.
 
-## 2. Speed and fail-open
+## 2. Cursor Cloud Agents: fresh clones and vendored hooks
+
+### Confirmed in Cursor Cloud Agents
+
+- Cloud Agents call the repository's `.cursor/hooks.json`. The `preToolUse`, `postToolUse` and `beforeShellExecution` hooks all ran.
+- The file-writing tool is named `Write`, so the current matcher matches it.
+- The cloud VM did not run `npm install` by itself. A hook command that pointed at `node_modules/supabase-guardrails/dist/cli.cjs` failed with `Cannot find module`. Hooks fail open, so a migration that created a public table without RLS was written without a useful warning.
+- The `npx --yes supabase-guardrails@...` form could not run because the package was not published to npm.
+- Copying `dist/cli.cjs` and `dist/libpg-query.wasm` into the repository and calling them directly with `node` started the checker. In that environment the first call took about 0.2 s and later calls about 0.06 s.
+
+### Not verified in Cursor Cloud Agents yet
+
+- A write being denied and then fixed with the vendored hook form.
+- The response to Supabase MCP `execute_sql` or `apply_migration` calls.
+
+## 3. Speed and fail-open
 
 From the live session log: 120 hook calls between 18:59 and 19:12 UTC, in-process time.
 
@@ -64,7 +79,7 @@ Fail-open is tested in [`test/hooks.test.ts`](../test/hooks.test.ts):
 - Unparseable SQL is allowed and reported as low.
 - Internal errors are logged and allowed.
 
-## 3. False positives
+## 4. False positives
 
 ### Good fixtures
 
@@ -99,7 +114,7 @@ The first run found **11 false-positive highs and 5 false-positive lows**. They 
 - Empty `seed.sql` files were reported as parse errors.
 - `search_path` findings were lowered from high to medium, matching the Security Advisor's WARN level.
 
-## 4. Fresh install
+## 5. Fresh install
 
 This tests the "first result in under a minute" goal.
 
@@ -107,19 +122,19 @@ This tests the "first result in under a minute" goal.
 - The first `npx supabase-guardrails check` took 428 ms, with no config:
   - 1 high: the new table;
   - 3 lows: the demo's intentionally public read policies.
-- `npx supabase-guardrails init` created all files. The generated hooks call `node node_modules/supabase-guardrails/dist/cli.cjs` directly. Claude Code's hook is prefixed with `"$CLAUDE_PROJECT_DIR"`.
+- `npx supabase-guardrails init` created all files. The generated hooks call the project launcher at `.supabase-guardrails/hook.cjs`. Claude Code's hook is prefixed with `"$CLAUDE_PROJECT_DIR"`. The checker itself is vendored in `.supabase-guardrails/`, so it exists after a fresh clone without `npm install`.
 
-## 5. Test suite
+## 6. Test suite
 
-`npm test` runs 159 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
+`npm test` runs 167 tests, on Node 20 and 22 in CI. The test runner needs Node 20 or newer, so on Node 18 CI runs the bundled CLI against the good and bad fixtures instead:
 
 - **Fixtures.**
   - Every violation marked in [`test/fixtures/bad/`](../test/fixtures/bad) is reported, with the expected rule, line and severity, and nothing else is.
   - Every rule has a fixture, except `rls_enabled_no_policy` and `env_file_not_gitignored`, which are covered by unit tests.
 - **Rule docs.** Every bad example in [rules.md](rules.md) is reported and every good example is not.
 - **Hooks.** These use real Cursor payloads ([`test/fixtures/hook-payloads/`](../test/fixtures/hook-payloads)) and Claude Code payloads in the documented format. They cover write, edit, multi-edit, shell, MCP, post-write and files changed by a shell command (one test runs a real `sed -i`), plus deduplication and fail-open.
-- **CLI.** Exit codes, GitHub annotations and job summary, baseline (which survives line shifts), and `init` (idempotent, merges into existing files).
-- **Plugin packaging.** Both manifests point at existing files. The plugin hooks are identical to the ones `init` writes, and the bundled hook commands really deny.
+- **CLI.** Exit codes, GitHub annotations and job summary, baseline (which survives line shifts), `init` (idempotent, merges into existing files, vendored hooks in a fresh clone) and `doctor`.
+- **Plugin packaging.** Both manifests point at existing files. The plugin hooks use the same events and matchers as the ones `init` writes, and the bundled hook commands really deny.
 - **Real-world schemas** (see above).
 
 The GitHub Action is smoke-tested in CI: it passes on the good fixture and is expected to fail on the bad one.

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { checkTargets, failing } from "./check";
 import { loadConfig } from "./config";
+import { runDoctor } from "./doctor";
 import { runHook } from "./hooks";
 import { runInit } from "./init";
 import { formatGithub, formatJson, formatMarkdownSummary, formatText, ruleDocs } from "./report";
@@ -19,8 +20,10 @@ Usage:
       --min-severity high|medium|low      Hide findings below this severity in text output
       --no-baseline                       Report findings that are in the baseline too
   supabase-guardrails baseline [paths...] Record current findings so only new ones are reported
-  supabase-guardrails init [--cursor] [--claude] [--rules] [--ci]
+  supabase-guardrails init [--cursor] [--claude] [--rules] [--ci] [--no-vendor]
                                           Add agent hooks, agent rules and a CI workflow to this project
+                                          (default: vendor the checker in .supabase-guardrails)
+  supabase-guardrails doctor               Check that hooks work in a fresh clone
   supabase-guardrails explain <rule>      Explain a rule for beginners
   supabase-guardrails rules               List all rules
   supabase-guardrails hook [cursor|claude] [--log file]
@@ -131,6 +134,8 @@ async function main(argv: string[]): Promise<number> {
     }
     case "init":
       return runInit(cwd, args.flags);
+    case "doctor":
+      return runDoctor(cwd);
     case "explain": {
       const doc = rest[0] ? ruleDocs(rest[0]) : undefined;
       if (!doc) {

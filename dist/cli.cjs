@@ -116,24 +116,24 @@ var require_libpg_query = __commonJS({
           _scriptName = self.location.href;
         }
         var scriptDirectory = "";
-        function locateFile(path10) {
+        function locateFile(path11) {
           if (Module["locateFile"]) {
-            return Module["locateFile"](path10, scriptDirectory);
+            return Module["locateFile"](path11, scriptDirectory);
           }
-          return scriptDirectory + path10;
+          return scriptDirectory + path11;
         }
         var readAsync, readBinary;
         if (ENVIRONMENT_IS_NODE) {
-          var fs9 = require("node:fs");
+          var fs10 = require("node:fs");
           scriptDirectory = __dirname + "/";
           readBinary = (filename) => {
             filename = isFileURI(filename) ? new URL(filename) : filename;
-            var ret = fs9.readFileSync(filename);
+            var ret = fs10.readFileSync(filename);
             return ret;
           };
           readAsync = async (filename, binary = true) => {
             filename = isFileURI(filename) ? new URL(filename) : filename;
-            var ret = fs9.readFileSync(filename, binary ? void 0 : "utf8");
+            var ret = fs10.readFileSync(filename, binary ? void 0 : "utf8");
             return ret;
           };
           if (process.argv.length > 1) {
@@ -289,8 +289,8 @@ var require_libpg_query = __commonJS({
           var info = getWasmImports();
           var instantiateWasm = Module["instantiateWasm"];
           if (instantiateWasm) {
-            return new Promise((resolve7) => {
-              instantiateWasm(info, (inst) => resolve7(receiveInstance(inst)));
+            return new Promise((resolve9) => {
+              instantiateWasm(info, (inst) => resolve9(receiveInstance(inst)));
             });
           }
           wasmBinaryFile ??= findWasmBinary();
@@ -484,7 +484,7 @@ var require_libpg_query = __commonJS({
           }
           return false;
         };
-        var PATH = { isAbs: (path10) => path10.charAt(0) === "/", splitPath: (filename) => {
+        var PATH = { isAbs: (path11) => path11.charAt(0) === "/", splitPath: (filename) => {
           var splitPathRe = /^(\/?|)([\s\S]*?)((?:\.{1,2}|[^\/]+?|)(\.[^.\/]*|))(?:[\/]*)$/;
           return splitPathRe.exec(filename).slice(1);
         }, normalizeArray: (parts, allowAboveRoot) => {
@@ -507,18 +507,18 @@ var require_libpg_query = __commonJS({
             }
           }
           return parts;
-        }, normalize: (path10) => {
-          var isAbsolute2 = PATH.isAbs(path10), trailingSlash = path10.slice(-1) === "/";
-          path10 = PATH.normalizeArray(path10.split("/").filter((p) => !!p), !isAbsolute2).join("/");
-          if (!path10 && !isAbsolute2) {
-            path10 = ".";
+        }, normalize: (path11) => {
+          var isAbsolute2 = PATH.isAbs(path11), trailingSlash = path11.slice(-1) === "/";
+          path11 = PATH.normalizeArray(path11.split("/").filter((p) => !!p), !isAbsolute2).join("/");
+          if (!path11 && !isAbsolute2) {
+            path11 = ".";
           }
-          if (path10 && trailingSlash) {
-            path10 += "/";
+          if (path11 && trailingSlash) {
+            path11 += "/";
           }
-          return (isAbsolute2 ? "/" : "") + path10;
-        }, dirname: (path10) => {
-          var result = PATH.splitPath(path10), root = result[0], dir = result[1];
+          return (isAbsolute2 ? "/" : "") + path11;
+        }, dirname: (path11) => {
+          var result = PATH.splitPath(path11), root = result[0], dir = result[1];
           if (!root && !dir) {
             return ".";
           }
@@ -526,7 +526,7 @@ var require_libpg_query = __commonJS({
             dir = dir.slice(0, -1);
           }
           return root + dir;
-        }, basename: (path10) => path10 && path10.match(/([^\/]+|\/)\/*$/)[1], join: (...paths) => PATH.normalize(paths.join("/")), join2: (l, r) => PATH.normalize(l + "/" + r) };
+        }, basename: (path11) => path11 && path11.match(/([^\/]+|\/)\/*$/)[1], join: (...paths) => PATH.normalize(paths.join("/")), join2: (l, r) => PATH.normalize(l + "/" + r) };
         var initRandomFill = () => {
           if (ENVIRONMENT_IS_NODE) {
             var nodeCrypto = require("node:crypto");
@@ -538,14 +538,14 @@ var require_libpg_query = __commonJS({
         var PATH_FS = { resolve: (...args) => {
           var resolvedPath = "", resolvedAbsolute = false;
           for (var i = args.length - 1; i >= -1 && !resolvedAbsolute; i--) {
-            var path10 = i >= 0 ? args[i] : FS.cwd();
-            if (typeof path10 != "string") {
+            var path11 = i >= 0 ? args[i] : FS.cwd();
+            if (typeof path11 != "string") {
               throw new TypeError("Arguments to path.resolve must be strings");
-            } else if (!path10) {
+            } else if (!path11) {
               return "";
             }
-            resolvedPath = path10 + "/" + resolvedPath;
-            resolvedAbsolute = PATH.isAbs(path10);
+            resolvedPath = path11 + "/" + resolvedPath;
+            resolvedAbsolute = PATH.isAbs(path11);
           }
           resolvedPath = PATH.normalizeArray(resolvedPath.split("/").filter((p) => !!p), !resolvedAbsolute).join("/");
           return (resolvedAbsolute ? "/" : "") + resolvedPath || ".";
@@ -645,7 +645,7 @@ var require_libpg_query = __commonJS({
               var bytesRead = 0;
               var fd = process.stdin.fd;
               try {
-                bytesRead = fs9.readSync(fd, buf, 0, BUFSIZE);
+                bytesRead = fs10.readSync(fd, buf, 0, BUFSIZE);
               } catch (e) {
                 if (e.toString().includes("EOF")) bytesRead = 0;
                 else throw e;
@@ -997,7 +997,7 @@ var require_libpg_query = __commonJS({
         };
         var addRunDependency = (id) => {
           if (!runDependencies) {
-            dependenciesPromise = new Promise((resolve7) => dependenciesPromiseResolve = resolve7);
+            dependenciesPromise = new Promise((resolve9) => dependenciesPromiseResolve = resolve9);
           }
           runDependencies++;
           Module["monitorRunDependencies"]?.(runDependencies);
@@ -1122,16 +1122,16 @@ var require_libpg_query = __commonJS({
               excl[i].cb(flags);
             }
           }
-        }, lookupPath(path10, opts = {}) {
-          if (!path10) {
+        }, lookupPath(path11, opts = {}) {
+          if (!path11) {
             throw new FS.ErrnoError(44);
           }
           opts.follow_mount ??= true;
-          if (!PATH.isAbs(path10)) {
-            path10 = FS.cwd() + "/" + path10;
+          if (!PATH.isAbs(path11)) {
+            path11 = FS.cwd() + "/" + path11;
           }
           linkloop: for (var nlinks = 0; nlinks < 40; nlinks++) {
-            var parts = path10.split("/").filter((p) => !!p);
+            var parts = path11.split("/").filter((p) => !!p);
             var current = FS.root;
             var current_path = "/";
             for (var i = 0; i < parts.length; i++) {
@@ -1145,7 +1145,7 @@ var require_libpg_query = __commonJS({
               if (parts[i] === "..") {
                 current_path = PATH.dirname(current_path);
                 if (FS.isRoot(current)) {
-                  path10 = current_path + "/" + parts.slice(i + 1).join("/");
+                  path11 = current_path + "/" + parts.slice(i + 1).join("/");
                   nlinks--;
                   continue linkloop;
                 } else {
@@ -1173,7 +1173,7 @@ var require_libpg_query = __commonJS({
                 if (!PATH.isAbs(link)) {
                   link = PATH.dirname(current_path) + "/" + link;
                 }
-                path10 = link + "/" + parts.slice(i + 1).join("/");
+                path11 = link + "/" + parts.slice(i + 1).join("/");
                 continue linkloop;
               }
             }
@@ -1181,14 +1181,14 @@ var require_libpg_query = __commonJS({
           }
           throw new FS.ErrnoError(32);
         }, getPath(node) {
-          var path10;
+          var path11;
           while (true) {
             if (FS.isRoot(node)) {
               var mount = node.mount.mountpoint;
-              if (!path10) return mount;
-              return mount[mount.length - 1] !== "/" ? `${mount}/${path10}` : mount + path10;
+              if (!path11) return mount;
+              return mount[mount.length - 1] !== "/" ? `${mount}/${path11}` : mount + path11;
             }
-            path10 = path10 ? `${node.name}/${path10}` : node.name;
+            path11 = path11 ? `${node.name}/${path11}` : node.name;
             node = node.parent;
           }
         }, hashName(parentid, name) {
@@ -1472,10 +1472,10 @@ var require_libpg_query = __commonJS({
           node.mount.mounts.splice(idx, 1);
         }, lookup(parent, name) {
           return parent.node_ops.lookup(parent, name);
-        }, mknod(path10, mode, dev) {
-          var lookup = FS.lookupPath(path10, { parent: true });
+        }, mknod(path11, mode, dev) {
+          var lookup = FS.lookupPath(path11, { parent: true });
           var parent = lookup.node;
-          var name = PATH.basename(path10);
+          var name = PATH.basename(path11);
           if (!name) {
             throw new FS.ErrnoError(28);
           }
@@ -1490,8 +1490,8 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(63);
           }
           return parent.node_ops.mknod(parent, name, mode, dev);
-        }, statfs(path10) {
-          return FS.statfsNode(FS.lookupPath(path10, { follow: true }).node);
+        }, statfs(path11) {
+          return FS.statfsNode(FS.lookupPath(path11, { follow: true }).node);
         }, statfsStream(stream) {
           return FS.statfsNode(stream.node);
         }, statfsNode(node) {
@@ -1500,20 +1500,20 @@ var require_libpg_query = __commonJS({
             Object.assign(rtn, node.node_ops.statfs(node.mount.opts.root));
           }
           return rtn;
-        }, create(path10, mode = 438) {
+        }, create(path11, mode = 438) {
           mode &= 4095;
           mode |= 32768;
-          return FS.mknod(path10, mode, 0);
-        }, mkdir(path10, mode = 511) {
+          return FS.mknod(path11, mode, 0);
+        }, mkdir(path11, mode = 511) {
           mode &= 511 | 512;
           mode |= 16384;
-          return FS.mknod(path10, mode, 0);
-        }, mkdirTree(path10, mode) {
-          var dirs = path10.split("/");
+          return FS.mknod(path11, mode, 0);
+        }, mkdirTree(path11, mode) {
+          var dirs = path11.split("/");
           var d = "";
           for (var dir of dirs) {
             if (!dir) continue;
-            if (d || PATH.isAbs(path10)) d += "/";
+            if (d || PATH.isAbs(path11)) d += "/";
             d += dir;
             try {
               FS.mkdir(d, mode);
@@ -1521,13 +1521,13 @@ var require_libpg_query = __commonJS({
               if (e.errno != 20) throw e;
             }
           }
-        }, mkdev(path10, mode, dev) {
+        }, mkdev(path11, mode, dev) {
           if (typeof dev == "undefined") {
             dev = mode;
             mode = 438;
           }
           mode |= 8192;
-          return FS.mknod(path10, mode, dev);
+          return FS.mknod(path11, mode, dev);
         }, symlink(oldpath, newpath) {
           if (!PATH_FS.resolve(oldpath)) {
             throw new FS.ErrnoError(44);
@@ -1576,12 +1576,12 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(75);
           }
           var old_node = FS.lookupNode(old_dir, old_name);
-          var relative7 = PATH_FS.relative(old_path, new_dirname);
-          if (relative7.charAt(0) !== ".") {
+          var relative8 = PATH_FS.relative(old_path, new_dirname);
+          if (relative8.charAt(0) !== ".") {
             throw new FS.ErrnoError(28);
           }
-          relative7 = PATH_FS.relative(new_path, old_dirname);
-          if (relative7.charAt(0) !== ".") {
+          relative8 = PATH_FS.relative(new_path, old_dirname);
+          if (relative8.charAt(0) !== ".") {
             throw new FS.ErrnoError(55);
           }
           var new_node;
@@ -1622,10 +1622,10 @@ var require_libpg_query = __commonJS({
           } finally {
             FS.hashAddNode(old_node);
           }
-        }, rmdir(path10) {
-          var lookup = FS.lookupPath(path10, { parent: true });
+        }, rmdir(path11) {
+          var lookup = FS.lookupPath(path11, { parent: true });
           var parent = lookup.node;
-          var name = PATH.basename(path10);
+          var name = PATH.basename(path11);
           var node = FS.lookupNode(parent, name);
           var errCode = FS.mayDelete(parent, name, true);
           if (errCode) {
@@ -1639,18 +1639,18 @@ var require_libpg_query = __commonJS({
           }
           parent.node_ops.rmdir(parent, name);
           FS.destroyNode(node);
-        }, readdir(path10) {
-          var lookup = FS.lookupPath(path10, { follow: true });
+        }, readdir(path11) {
+          var lookup = FS.lookupPath(path11, { follow: true });
           var node = lookup.node;
           var readdir = FS.checkOpExists(node.node_ops.readdir, 54);
           return readdir(node);
-        }, unlink(path10) {
-          var lookup = FS.lookupPath(path10, { parent: true });
+        }, unlink(path11) {
+          var lookup = FS.lookupPath(path11, { parent: true });
           var parent = lookup.node;
           if (!parent) {
             throw new FS.ErrnoError(44);
           }
-          var name = PATH.basename(path10);
+          var name = PATH.basename(path11);
           var node = FS.lookupNode(parent, name);
           var errCode = FS.mayDelete(parent, name, false);
           if (errCode) {
@@ -1664,8 +1664,8 @@ var require_libpg_query = __commonJS({
           }
           parent.node_ops.unlink(parent, name);
           FS.destroyNode(node);
-        }, readlink(path10) {
-          var lookup = FS.lookupPath(path10);
+        }, readlink(path11) {
+          var lookup = FS.lookupPath(path11);
           var link = lookup.node;
           if (!link) {
             throw new FS.ErrnoError(44);
@@ -1674,8 +1674,8 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(28);
           }
           return link.node_ops.readlink(link);
-        }, stat(path10, dontFollow) {
-          var lookup = FS.lookupPath(path10, { follow: !dontFollow });
+        }, stat(path11, dontFollow) {
+          var lookup = FS.lookupPath(path11, { follow: !dontFollow });
           var node = lookup.node;
           var getattr = FS.checkOpExists(node.node_ops.getattr, 63);
           return getattr(node);
@@ -1687,37 +1687,37 @@ var require_libpg_query = __commonJS({
           getattr ??= node.node_ops.getattr;
           FS.checkOpExists(getattr, 63);
           return getattr(arg);
-        }, lstat(path10) {
-          return FS.stat(path10, true);
+        }, lstat(path11) {
+          return FS.stat(path11, true);
         }, doChmod(stream, node, mode, dontFollow) {
           FS.doSetAttr(stream, node, { mode: mode & 4095 | node.mode & ~4095, ctime: Date.now(), dontFollow });
-        }, chmod(path10, mode, dontFollow) {
+        }, chmod(path11, mode, dontFollow) {
           var node;
-          if (typeof path10 == "string") {
-            var lookup = FS.lookupPath(path10, { follow: !dontFollow });
+          if (typeof path11 == "string") {
+            var lookup = FS.lookupPath(path11, { follow: !dontFollow });
             node = lookup.node;
           } else {
-            node = path10;
+            node = path11;
           }
           FS.doChmod(null, node, mode, dontFollow);
-        }, lchmod(path10, mode) {
-          FS.chmod(path10, mode, true);
+        }, lchmod(path11, mode) {
+          FS.chmod(path11, mode, true);
         }, fchmod(fd, mode) {
           var stream = FS.getStreamChecked(fd);
           FS.doChmod(stream, stream.node, mode, false);
         }, doChown(stream, node, dontFollow) {
           FS.doSetAttr(stream, node, { timestamp: Date.now(), dontFollow });
-        }, chown(path10, uid, gid, dontFollow) {
+        }, chown(path11, uid, gid, dontFollow) {
           var node;
-          if (typeof path10 == "string") {
-            var lookup = FS.lookupPath(path10, { follow: !dontFollow });
+          if (typeof path11 == "string") {
+            var lookup = FS.lookupPath(path11, { follow: !dontFollow });
             node = lookup.node;
           } else {
-            node = path10;
+            node = path11;
           }
           FS.doChown(null, node, dontFollow);
-        }, lchown(path10, uid, gid) {
-          FS.chown(path10, uid, gid, true);
+        }, lchown(path11, uid, gid) {
+          FS.chown(path11, uid, gid, true);
         }, fchown(fd, uid, gid) {
           var stream = FS.getStreamChecked(fd);
           FS.doChown(stream, stream.node, false);
@@ -1733,16 +1733,16 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(errCode);
           }
           FS.doSetAttr(stream, node, { size: len, timestamp: Date.now() });
-        }, truncate(path10, len) {
+        }, truncate(path11, len) {
           if (len < 0) {
             throw new FS.ErrnoError(28);
           }
           var node;
-          if (typeof path10 == "string") {
-            var lookup = FS.lookupPath(path10, { follow: true });
+          if (typeof path11 == "string") {
+            var lookup = FS.lookupPath(path11, { follow: true });
             node = lookup.node;
           } else {
-            node = path10;
+            node = path11;
           }
           FS.doTruncate(null, node, len);
         }, ftruncate(fd, len) {
@@ -1751,11 +1751,11 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(28);
           }
           FS.doTruncate(stream, stream.node, len);
-        }, utime(path10, atime, mtime, dontFollow) {
-          var lookup = FS.lookupPath(path10, { follow: !dontFollow });
+        }, utime(path11, atime, mtime, dontFollow) {
+          var lookup = FS.lookupPath(path11, { follow: !dontFollow });
           FS.doSetAttr(null, lookup.node, { atime, mtime, dontFollow });
-        }, open(path10, flags, mode = 438) {
-          if (path10 === "") {
+        }, open(path11, flags, mode = 438) {
+          if (path11 === "") {
             throw new FS.ErrnoError(44);
           }
           flags = FS_modeStringToFlags(flags);
@@ -1766,13 +1766,13 @@ var require_libpg_query = __commonJS({
           }
           var node;
           var isDirPath;
-          if (typeof path10 == "object") {
-            node = path10;
+          if (typeof path11 == "object") {
+            node = path11;
           } else {
-            isDirPath = path10.endsWith("/");
-            var lookup = FS.lookupPath(path10, { follow: !(flags & 131072), noent_okay: true });
+            isDirPath = path11.endsWith("/");
+            var lookup = FS.lookupPath(path11, { follow: !(flags & 131072), noent_okay: true });
             node = lookup.node;
-            path10 = lookup.path;
+            path11 = lookup.path;
           }
           var created = false;
           if (flags & 64) {
@@ -1783,7 +1783,7 @@ var require_libpg_query = __commonJS({
             } else if (isDirPath) {
               throw new FS.ErrnoError(31);
             } else {
-              node = FS.mknod(path10, mode | 511, 0);
+              node = FS.mknod(path11, mode | 511, 0);
               created = true;
             }
           }
@@ -1922,14 +1922,14 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(59);
           }
           return stream.stream_ops.ioctl(stream, cmd, arg);
-        }, readFile(path10, opts = {}) {
+        }, readFile(path11, opts = {}) {
           opts.flags = opts.flags ?? 0;
           opts.encoding = opts.encoding ?? "binary";
           if (opts.encoding !== "utf8" && opts.encoding !== "binary") {
             abort(`Invalid encoding type "${opts.encoding}"`);
           }
-          var stream = FS.open(path10, opts.flags);
-          var stat = FS.stat(path10);
+          var stream = FS.open(path11, opts.flags);
+          var stat = FS.stat(path11);
           var length = stat.size;
           var buf = new Uint8Array(length);
           FS.read(stream, buf, 0, length, 0);
@@ -1938,14 +1938,14 @@ var require_libpg_query = __commonJS({
           }
           FS.close(stream);
           return buf;
-        }, writeFile(path10, data, opts = {}) {
+        }, writeFile(path11, data, opts = {}) {
           opts.flags = opts.flags ?? 577;
-          var stream = FS.open(path10, opts.flags, opts.mode);
+          var stream = FS.open(path11, opts.flags, opts.mode);
           data = FS_fileDataToTypedArray(data);
           FS.write(stream, data, 0, data.byteLength, void 0, opts.canOwn);
           FS.close(stream);
-        }, cwd: () => FS.currentPath, chdir(path10) {
-          var lookup = FS.lookupPath(path10, { follow: true });
+        }, cwd: () => FS.currentPath, chdir(path11) {
+          var lookup = FS.lookupPath(path11, { follow: true });
           if (lookup.node === null) {
             throw new FS.ErrnoError(44);
           }
@@ -2038,26 +2038,26 @@ var require_libpg_query = __commonJS({
               FS.close(stream);
             }
           }
-        }, findObject(path10, dontResolveLastLink) {
-          var ret = FS.analyzePath(path10, dontResolveLastLink);
+        }, findObject(path11, dontResolveLastLink) {
+          var ret = FS.analyzePath(path11, dontResolveLastLink);
           if (!ret.exists) {
             return null;
           }
           return ret.object;
-        }, analyzePath(path10, dontResolveLastLink) {
+        }, analyzePath(path11, dontResolveLastLink) {
           try {
-            var lookup = FS.lookupPath(path10, { follow: !dontResolveLastLink });
-            path10 = lookup.path;
+            var lookup = FS.lookupPath(path11, { follow: !dontResolveLastLink });
+            path11 = lookup.path;
           } catch (e) {
           }
           var ret = { isRoot: false, exists: false, error: 0, name: null, path: null, object: null, parentExists: false, parentPath: null, parentObject: null };
           try {
-            var lookup = FS.lookupPath(path10, { parent: true });
+            var lookup = FS.lookupPath(path11, { parent: true });
             ret.parentExists = true;
             ret.parentPath = lookup.path;
             ret.parentObject = lookup.node;
-            ret.name = PATH.basename(path10);
-            lookup = FS.lookupPath(path10, { follow: !dontResolveLastLink });
+            ret.name = PATH.basename(path11);
+            lookup = FS.lookupPath(path11, { follow: !dontResolveLastLink });
             ret.exists = true;
             ret.path = lookup.path;
             ret.object = lookup.node;
@@ -2067,9 +2067,9 @@ var require_libpg_query = __commonJS({
             ret.error = e.errno;
           }
           return ret;
-        }, createPath(parent, path10, canRead, canWrite) {
+        }, createPath(parent, path11, canRead, canWrite) {
           parent = typeof parent == "string" ? parent : FS.getPath(parent);
-          var parts = path10.split("/").reverse();
+          var parts = path11.split("/").reverse();
           while (parts.length) {
             var part = parts.pop();
             if (!part) continue;
@@ -2083,17 +2083,17 @@ var require_libpg_query = __commonJS({
           }
           return current;
         }, createFile(parent, name, properties, canRead, canWrite) {
-          var path10 = PATH.join2(typeof parent == "string" ? parent : FS.getPath(parent), name);
+          var path11 = PATH.join2(typeof parent == "string" ? parent : FS.getPath(parent), name);
           var mode = FS_getMode(canRead, canWrite);
-          return FS.create(path10, mode);
+          return FS.create(path11, mode);
         }, createDataFile(parent, name, data, canRead, canWrite, canOwn) {
-          var path10 = name;
+          var path11 = name;
           if (parent) {
             parent = typeof parent == "string" ? parent : FS.getPath(parent);
-            path10 = name ? PATH.join2(parent, name) : parent;
+            path11 = name ? PATH.join2(parent, name) : parent;
           }
           var mode = FS_getMode(canRead, canWrite);
-          var node = FS.create(path10, mode);
+          var node = FS.create(path11, mode);
           if (data) {
             data = FS_fileDataToTypedArray(data);
             FS.chmod(node, mode | 146);
@@ -2103,7 +2103,7 @@ var require_libpg_query = __commonJS({
             FS.chmod(node, mode);
           }
         }, createDevice(parent, name, input, output) {
-          var path10 = PATH.join2(typeof parent == "string" ? parent : FS.getPath(parent), name);
+          var path11 = PATH.join2(typeof parent == "string" ? parent : FS.getPath(parent), name);
           var mode = FS_getMode(!!input, !!output);
           FS.createDevice.major ??= 64;
           var dev = FS.makedev(FS.createDevice.major++, 0);
@@ -2146,7 +2146,7 @@ var require_libpg_query = __commonJS({
             }
             return i;
           } });
-          return FS.mkdev(path10, mode, dev);
+          return FS.mkdev(path11, mode, dev);
         }, forceLoadFile(obj) {
           if (obj.isDevice || obj.isFolder || obj.link || obj.contents) return true;
           if (globalThis.XMLHttpRequest) {
@@ -2290,9 +2290,9 @@ var require_libpg_query = __commonJS({
           node.stream_ops = stream_ops;
           return node;
         } };
-        var SYSCALLS = { currentUmask: 18, calculateAt(dirfd, path10, allowEmpty) {
-          if (PATH.isAbs(path10)) {
-            return path10;
+        var SYSCALLS = { currentUmask: 18, calculateAt(dirfd, path11, allowEmpty) {
+          if (PATH.isAbs(path11)) {
+            return path11;
           }
           var dir;
           if (dirfd === -100) {
@@ -2301,13 +2301,13 @@ var require_libpg_query = __commonJS({
             var dirstream = SYSCALLS.getStreamFromFD(dirfd);
             dir = dirstream.path;
           }
-          if (path10.length == 0) {
+          if (path11.length == 0) {
             if (!allowEmpty) {
               throw new FS.ErrnoError(44);
             }
             return dir;
           }
-          return dir + "/" + path10;
+          return dir + "/" + path11;
         }, writeStat(buf, stat) {
           HEAPU32[buf >> 2] = stat.dev;
           HEAPU32[buf + 4 >> 2] = stat.mode;
@@ -2636,7 +2636,7 @@ var require_libpg_query = __commonJS({
           var setStatus = Module["setStatus"];
           if (setStatus) {
             setStatus("Running...");
-            await new Promise((resolve7) => setTimeout(resolve7, 1));
+            await new Promise((resolve9) => setTimeout(resolve9, 1));
             setTimeout(setStatus, 1, "");
           }
           if (ABORT) return;
@@ -2788,9 +2788,9 @@ var require_wasm = __commonJS({
     instantiate();
     function invalidateModule(error) {
       if (wasmModule.HEAPU8.length > LARGE_HEAP_BYTES) {
-        largeHeapYield ??= new Promise((resolve7) => setTimeout(() => {
+        largeHeapYield ??= new Promise((resolve9) => setTimeout(() => {
           largeHeapYield = void 0;
-          resolve7();
+          resolve9();
         }, 0));
         if (++largeFailures === 1) {
           queueMicrotask(() => {
@@ -3104,8 +3104,8 @@ var require_wasm = __commonJS({
 });
 
 // src/cli.ts
-var fs8 = __toESM(require("node:fs"));
-var path9 = __toESM(require("node:path"));
+var fs9 = __toESM(require("node:fs"));
+var path10 = __toESM(require("node:path"));
 
 // src/check.ts
 var import_node_crypto = require("node:crypto");
@@ -3160,9 +3160,9 @@ function globToRegExp(glob) {
 }
 function isIgnoredPath(absFile, config) {
   if (config.ignorePaths.length === 0) return false;
-  const rel = path.relative(config.dir, absFile).split(path.sep).join("/");
-  if (rel.startsWith("..")) return false;
-  return config.ignorePaths.some((g) => globToRegExp(g).test(rel));
+  const rel2 = path.relative(config.dir, absFile).split(path.sep).join("/");
+  if (rel2.startsWith("..")) return false;
+  return config.ignorePaths.some((g) => globToRegExp(g).test(rel2));
 }
 
 // src/project.ts
@@ -3538,8 +3538,8 @@ function projectHints(root, cwd) {
     const spa = "vite" in deps || "react-scripts" in deps || "expo" in deps;
     const ssr = "next" in deps || "@sveltejs/kit" in deps || "nuxt" in deps || "astro" in deps || "@remix-run/node" in deps;
     if (spa && !ssr) {
-      const rel = toPosix(path3.relative(cwd, path3.join(dir, "src")));
-      clientSourceDirs.push(rel === "" ? "src" : rel);
+      const rel2 = toPosix(path3.relative(cwd, path3.join(dir, "src")));
+      clientSourceDirs.push(rel2 === "" ? "src" : rel2);
     }
   }
   return { clientSourceDirs };
@@ -4849,7 +4849,7 @@ async function runCheck(opts) {
   await initParser();
   const cwd = path5.resolve(opts.cwd);
   const config = opts.config ?? loadConfig(cwd);
-  const rel = (abs) => toPosix(path5.relative(cwd, abs)) || path5.basename(abs);
+  const rel2 = (abs) => toPosix(path5.relative(cwd, abs)) || path5.basename(abs);
   const contents = /* @__PURE__ */ new Map();
   const include = (abs) => !isIgnoredPath(abs, config);
   const sqlFiles = new Set(opts.sqlFiles.filter(include));
@@ -4865,8 +4865,8 @@ async function runCheck(opts) {
     const inputs = group.files.map((f) => {
       const content = readFile(f.abs, opts.overrides);
       if (content === void 0) return void 0;
-      contents.set(rel(f.abs), content);
-      return { path: rel(f.abs), content, kind: opts.adhocFiles?.has(f.abs) ? "adhoc" : f.kind };
+      contents.set(rel2(f.abs), content);
+      return { path: rel2(f.abs), content, kind: opts.adhocFiles?.has(f.abs) ? "adhoc" : f.kind };
     }).filter((x) => x !== void 0);
     const supabase = config.supabase ?? (group.supabaseRoot ? true : projectSupabase);
     const exposedSchemas = config.exposedSchemas ?? (group.supabaseRoot ? readExposedSchemas(group.supabaseRoot) : ["public"]);
@@ -4879,11 +4879,11 @@ async function runCheck(opts) {
     for (const abs of otherFiles) {
       const content = readFile(abs, opts.overrides);
       if (content === void 0) continue;
-      contents.set(rel(abs), content);
-      raw.push(...scanSecrets(rel(abs), content, hints, () => isGitIgnored(abs)));
+      contents.set(rel2(abs), content);
+      raw.push(...scanSecrets(rel2(abs), content, hints, () => isGitIgnored(abs)));
     }
   }
-  const only = opts.onlyFiles ? new Set([...opts.onlyFiles].map(rel)) : void 0;
+  const only = opts.onlyFiles ? new Set([...opts.onlyFiles].map(rel2)) : void 0;
   const baseline = opts.useBaseline === false ? /* @__PURE__ */ new Set() : loadBaseline(config);
   const directivesCache = /* @__PURE__ */ new Map();
   const seen = /* @__PURE__ */ new Map();
@@ -4931,11 +4931,156 @@ async function checkTargets(targets, cwd, extra = {}) {
   return runCheck({ cwd, sqlFiles, otherFiles, config, ...extra });
 }
 
+// src/doctor.ts
+var import_node_child_process2 = require("node:child_process");
+var fs5 = __toESM(require("node:fs"));
+var path6 = __toESM(require("node:path"));
+function readJson(file) {
+  try {
+    return JSON.parse(fs5.readFileSync(file, "utf8"));
+  } catch {
+    return void 0;
+  }
+}
+function collectCommands(value, out = []) {
+  if (Array.isArray(value)) {
+    for (const v of value) collectCommands(v, out);
+  } else if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "command" && typeof v === "string") out.push(v);
+      else collectCommands(v, out);
+    }
+  }
+  return out;
+}
+function inGitRepo(cwd) {
+  try {
+    (0, import_node_child_process2.execFileSync)("git", ["rev-parse", "--is-inside-work-tree"], { cwd, stdio: "pipe" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function tracked(cwd, rel2) {
+  try {
+    (0, import_node_child_process2.execFileSync)("git", ["ls-files", "--error-unmatch", "--", rel2], { cwd, stdio: "pipe" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function nodeTarget(command, cwd) {
+  const expanded = command.replace(/\$\{CLAUDE_PROJECT_DIR\}|\$CLAUDE_PROJECT_DIR/g, cwd).replace(/\$\{CURSOR_PROJECT_DIR\}|\$CURSOR_PROJECT_DIR/g, cwd);
+  const m = expanded.match(/(?:^|\s)node\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
+  const target = m?.[1] ?? m?.[2] ?? m?.[3];
+  if (!target) return void 0;
+  return path6.resolve(cwd, target);
+}
+function rel(cwd, file) {
+  return path6.relative(cwd, file).split(path6.sep).join("/");
+}
+function ignoresVendor(cwd) {
+  const file = path6.join(cwd, ".gitignore");
+  if (!fs5.existsSync(file)) return false;
+  return fs5.readFileSync(file, "utf8").split(/\r?\n/).map((line) => line.trim()).some((line) => /^\/?\.supabase-guardrails\/?$/.test(line));
+}
+function checkLauncherTarget(cwd, command) {
+  const out = [];
+  if (/\bnpx\b/.test(command) && command.includes("supabase-guardrails")) {
+    out.push({
+      level: "FAIL",
+      message: `hook command uses npx. It needs a version published to npm, and npx may be slow or unavailable in cloud agents. Fix: run init without --hook-command and commit .supabase-guardrails/.`
+    });
+    return out;
+  }
+  let target = nodeTarget(command, cwd);
+  if (command.includes(".supabase-guardrails/hook.cjs")) target = path6.join(cwd, ".supabase-guardrails", "hook.cjs");
+  if (command.includes(".supabase-guardrails/cli.cjs")) target = path6.join(cwd, ".supabase-guardrails", "cli.cjs");
+  if (!target) {
+    out.push({ level: "WARN", message: `could not verify custom hook command "${command}". Fix: make sure it works in a fresh clone without npm install.` });
+    return out;
+  }
+  const targetRel = rel(cwd, target);
+  if (!fs5.existsSync(target)) {
+    out.push({ level: "FAIL", message: `${targetRel || target} does not exist. Fix: run supabase-guardrails init and commit the generated hook files.` });
+    return out;
+  }
+  const vendorDir = path6.join(cwd, ".supabase-guardrails");
+  const usesProjectLauncher = target === path6.join(vendorDir, "hook.cjs") || target === path6.join(vendorDir, "cli.cjs");
+  if (usesProjectLauncher) {
+    for (const name of ["cli.cjs", "libpg-query.wasm"]) {
+      if (!fs5.existsSync(path6.join(vendorDir, name))) {
+        out.push({
+          level: "FAIL",
+          message: `.supabase-guardrails/${name} is missing in a fresh clone. Fix: run supabase-guardrails init without --no-vendor and commit .supabase-guardrails/. If this project intentionally uses --no-vendor, npm install must run before agents start.`
+        });
+      }
+    }
+  } else if (targetRel.includes("node_modules/")) {
+    out.push({
+      level: "FAIL",
+      message: `${targetRel} is inside node_modules, which is absent in a fresh clone. Fix: run supabase-guardrails init without --no-vendor and commit .supabase-guardrails/.`
+    });
+  }
+  return out;
+}
+function inspectProject(cwd) {
+  const items = [];
+  const major = Number(process.versions.node.split(".")[0]);
+  if (major >= 18) items.push({ level: "OK", message: `Node.js ${process.versions.node} satisfies the required >=18.` });
+  else items.push({ level: "FAIL", message: `Node.js ${process.versions.node} is too old. Fix: use Node.js 18 or newer.` });
+  const configs = [path6.join(cwd, ".cursor", "hooks.json"), path6.join(cwd, ".claude", "settings.json")];
+  const existing = configs.filter((file) => fs5.existsSync(file));
+  const commands = [];
+  for (const file of existing) {
+    const json = readJson(file);
+    const ours = collectCommands(json ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
+    if (ours.length > 0) commands.push(...ours);
+    else items.push({ level: "FAIL", message: `${rel(cwd, file)} has no supabase-guardrails hook command. Fix: run supabase-guardrails init.` });
+  }
+  if (existing.length === 0) {
+    items.push({ level: "FAIL", message: "no hook settings file was found. Fix: run supabase-guardrails init and commit .cursor/hooks.json or .claude/settings.json." });
+  } else if (commands.length > 0) {
+    items.push({ level: "OK", message: `found ${commands.length} supabase-guardrails hook command${commands.length === 1 ? "" : "s"}.` });
+  }
+  for (const command of [...new Set(commands)]) items.push(...checkLauncherTarget(cwd, command));
+  const git = inGitRepo(cwd);
+  if (!git) {
+    items.push({ level: "FAIL", message: "this folder is not a git repository. Fix: commit the hook settings and .supabase-guardrails/ so cloud agents receive them." });
+  } else {
+    const mustTrack = existing.map((file) => rel(cwd, file));
+    const vendorDir = path6.join(cwd, ".supabase-guardrails");
+    if (fs5.existsSync(vendorDir)) {
+      for (const name of ["hook.cjs", "cli.cjs", "libpg-query.wasm", "version.json"]) {
+        const file = path6.join(vendorDir, name);
+        if (fs5.existsSync(file)) mustTrack.push(rel(cwd, file));
+      }
+    }
+    for (const file of [...new Set(mustTrack)]) {
+      if (tracked(cwd, file)) items.push({ level: "OK", message: `${file} is tracked by git.` });
+      else items.push({ level: "FAIL", message: `${file} is not tracked by git. Fix: git add ${file} and commit it.` });
+    }
+  }
+  if (ignoresVendor(cwd)) {
+    items.push({ level: "FAIL", message: ".gitignore ignores .supabase-guardrails/. Fix: remove that ignore rule, or add a negation for the files, then commit them." });
+  }
+  const unique = items.filter((item, index) => items.findIndex((other) => other.level === item.level && other.message === item.message) === index);
+  const problems = unique.filter((item) => item.level === "FAIL").length;
+  const lines = unique.map((item) => `${item.level} ${item.message}`);
+  lines.push(problems === 0 ? "doctor: no problems found." : `doctor: ${problems} problem${problems === 1 ? "" : "s"} found.`);
+  return { lines, problems };
+}
+function runDoctor(cwd) {
+  const result = inspectProject(cwd);
+  for (const line of result.lines) console.log(line);
+  return result.problems === 0 ? 0 : 1;
+}
+
 // src/hooks.ts
 var import_node_crypto2 = require("node:crypto");
-var fs6 = __toESM(require("node:fs"));
+var fs7 = __toESM(require("node:fs"));
 var os = __toESM(require("node:os"));
-var path7 = __toESM(require("node:path"));
+var path8 = __toESM(require("node:path"));
 
 // src/report.ts
 var useColor = () => !!process.stdout.isTTY && !process.env.NO_COLOR;
@@ -5081,8 +5226,8 @@ function ruleDocs(ruleId) {
 }
 
 // src/shell.ts
-var fs5 = __toESM(require("node:fs"));
-var path6 = __toESM(require("node:path"));
+var fs6 = __toESM(require("node:fs"));
+var path7 = __toESM(require("node:path"));
 var SQL_KEYWORDS = /\b(drop|truncate|delete|update|alter|create|grant|revoke|insert)\b/i;
 var COMMAND_LABEL = "(shell command)";
 function commandFinding(ruleId, message, fix) {
@@ -5107,9 +5252,9 @@ function extractSql(command, cwd) {
     if (SQL_KEYWORDS.test(s) && /\s/.test(s.trim())) out.push(s);
   }
   for (const m of rest.matchAll(/(?:^|\s)(?:-f|--file(?:=|\s+))\s*([^\s;&|]+\.sql)\b/g)) {
-    const file = path6.resolve(cwd, m[1].replace(/^['"]|['"]$/g, ""));
+    const file = path7.resolve(cwd, m[1].replace(/^['"]|['"]$/g, ""));
     try {
-      out.push(fs5.readFileSync(file, "utf8"));
+      out.push(fs6.readFileSync(file, "utf8"));
     } catch {
     }
   }
@@ -5117,7 +5262,7 @@ function extractSql(command, cwd) {
 }
 async function analyzeSqlText(sql, cwd, config, mode) {
   if (mode.kind === "adhoc") {
-    const virtual2 = path6.join(cwd, "__guardrails_adhoc__.sql");
+    const virtual2 = path7.join(cwd, "__guardrails_adhoc__.sql");
     const res2 = await runCheck({
       cwd,
       sqlFiles: [],
@@ -5131,7 +5276,7 @@ async function analyzeSqlText(sql, cwd, config, mode) {
     return res2.findings.map((f) => ({ ...f, file: mode.label }));
   }
   const existing = migrationFiles(mode.supabaseRoot);
-  const virtual = path6.join(mode.supabaseRoot, "supabase", "migrations", "99999999999999_guardrails_pending.sql");
+  const virtual = path7.join(mode.supabaseRoot, "supabase", "migrations", "99999999999999_guardrails_pending.sql");
   const res = await runCheck({
     cwd,
     sqlFiles: existing,
@@ -5156,7 +5301,7 @@ function visitedDirs(command, cwd) {
   for (const m of command.matchAll(CD_STRICT)) {
     const target = cdTarget(m[1]);
     if (target === void 0) continue;
-    dir = path6.resolve(dir, target);
+    dir = path7.resolve(dir, target);
     dirs.push(dir);
   }
   return dirs;
@@ -5166,15 +5311,15 @@ function possibleDirs(command, cwd, max = 64) {
   const dirs = /* @__PURE__ */ new Set([cwd]);
   let chain = cwd;
   for (const target of targets) {
-    dirs.add(path6.resolve(cwd, target));
-    chain = path6.resolve(chain, target);
+    dirs.add(path7.resolve(cwd, target));
+    chain = path7.resolve(chain, target);
     dirs.add(chain);
   }
   const seen = /* @__PURE__ */ new Set([cwd]);
   for (const target of targets) {
     for (const from of [...seen]) {
       if (dirs.size >= max && seen.size >= max) break;
-      const next = path6.resolve(from, target);
+      const next = path7.resolve(from, target);
       seen.add(next);
       if (dirs.size < max) dirs.add(next);
     }
@@ -5199,7 +5344,7 @@ async function analyzeCommand(command, hookCwd, config) {
     );
   }
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
-    const root = findSupabaseRoot(cwd, path6.parse(cwd).root);
+    const root = findSupabaseRoot(cwd, path7.parse(cwd).root);
     if (root) {
       const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
@@ -5228,11 +5373,11 @@ ${list}`,
   }
   const written = cmd.match(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]*supabase\/migrations\/[^\s'";&|]+\.sql)/);
   if (written) {
-    const target = path6.resolve(cwd, written[1]);
-    const root = findSupabaseRoot(path6.dirname(target), path6.parse(target).root);
+    const target = path7.resolve(cwd, written[1]);
+    const root = findSupabaseRoot(path7.dirname(target), path7.parse(target).root);
     const sql = extractSql(cmd, cwd).join(";\n");
     if (root && sql.trim()) {
-      const label = path6.relative(cwd, target).split(path6.sep).join("/");
+      const label = path7.relative(cwd, target).split(path7.sep).join("/");
       findings.push(...await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root }));
     }
   } else if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
@@ -5291,10 +5436,10 @@ function normalize(payload, dialect, root) {
   if (/^(Write|Edit|MultiEdit|StrReplace)$/.test(tool) && filePath) {
     if (isPost) return { kind: "postwrite", filePath };
     if (typeof input.content === "string") return { kind: "write", filePath, content: input.content };
-    const abs = path7.resolve(root, filePath);
+    const abs = path8.resolve(root, filePath);
     let current = "";
     try {
-      current = fs6.readFileSync(abs, "utf8");
+      current = fs7.readFileSync(abs, "utf8");
     } catch {
       current = "";
     }
@@ -5315,8 +5460,8 @@ function normalize(payload, dialect, root) {
 }
 function projectRoot(payload, filePath) {
   const roots = Array.isArray(payload.workspace_roots) ? payload.workspace_roots : [];
-  if (filePath && path7.isAbsolute(filePath)) {
-    const match = roots.filter((r) => filePath.startsWith(r.endsWith(path7.sep) ? r : r + path7.sep)).sort((a, b) => b.length - a.length)[0];
+  if (filePath && path8.isAbsolute(filePath)) {
+    const match = roots.filter((r) => filePath.startsWith(r.endsWith(path8.sep) ? r : r + path8.sep)).sort((a, b) => b.length - a.length)[0];
     if (match) return match;
   }
   return roots[0] || process.env.CURSOR_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd();
@@ -5325,14 +5470,14 @@ function isCheckable(file) {
   return file.endsWith(".sql") || isEnvFile(file) || isCodeFile(file);
 }
 async function checkFile(abs, root, content) {
-  const config = loadConfig(path7.dirname(abs), root);
+  const config = loadConfig(path8.dirname(abs), root);
   if (isIgnoredPath(abs, config)) return [];
   const overrides = content === void 0 ? void 0 : /* @__PURE__ */ new Map([[abs, content]]);
   const sqlFiles = [];
   const otherFiles = [];
   if (abs.endsWith(".sql")) {
     if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(abs))) {
-      const sbRoot = findSupabaseRoot(path7.dirname(abs), root);
+      const sbRoot = findSupabaseRoot(path8.dirname(abs), root);
       if (sbRoot) sqlFiles.push(...migrationFiles(sbRoot));
     }
     if (!overrides) sqlFiles.push(abs);
@@ -5343,13 +5488,13 @@ async function checkFile(abs, root, content) {
   return activeFindings(res.findings);
 }
 function configFor(dir, root) {
-  const rel = path7.relative(root, dir);
-  const inside = rel === "" || !rel.startsWith("..") && !path7.isAbsolute(rel);
+  const rel2 = path8.relative(root, dir);
+  const inside = rel2 === "" || !rel2.startsWith("..") && !path8.isAbsolute(rel2);
   return inside ? loadConfig(dir, root) : loadConfig(root, root);
 }
 async function checkWatchedFiles(files, root) {
   const byDir = /* @__PURE__ */ new Map();
-  for (const f of files) byDir.set(path7.dirname(f), [...byDir.get(path7.dirname(f)) ?? [], f]);
+  for (const f of files) byDir.set(path8.dirname(f), [...byDir.get(path8.dirname(f)) ?? [], f]);
   const out = [];
   for (const [dir, group] of byDir) {
     const config = configFor(dir, root);
@@ -5365,15 +5510,15 @@ async function checkWatchedFiles(files, root) {
 function stateDir() {
   if (process.env.SUPABASE_GUARDRAILS_STATE_DIR) return process.env.SUPABASE_GUARDRAILS_STATE_DIR;
   const uid = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
-  return path7.join(os.tmpdir(), `supabase-guardrails-hooks${uid}`);
+  return path8.join(os.tmpdir(), `supabase-guardrails-hooks${uid}`);
 }
 function ensureStateDir() {
   const dir = stateDir();
-  fs6.mkdirSync(dir, { recursive: true, mode: 448 });
+  fs7.mkdirSync(dir, { recursive: true, mode: 448 });
   if (!process.env.SUPABASE_GUARDRAILS_STATE_DIR && typeof process.getuid === "function") {
-    const st = fs6.lstatSync(dir);
+    const st = fs7.lstatSync(dir);
     if (!st.isDirectory() || st.uid !== process.getuid()) throw new Error(`${dir} is not owned by the current user`);
-    if (st.mode & 63) fs6.chmodSync(dir, 448);
+    if (st.mode & 63) fs7.chmodSync(dir, 448);
   }
   return dir;
 }
@@ -5386,16 +5531,16 @@ function watchedFiles(dirs, migrationsOnly = false) {
   for (const dir of dirs) {
     let names = [];
     try {
-      names = fs6.readdirSync(dir);
+      names = fs7.readdirSync(dir);
     } catch {
     }
-    const envs = migrationsOnly ? [] : names.filter((n) => isEnvFile(n)).map((n) => path7.join(dir, n));
+    const envs = migrationsOnly ? [] : names.filter((n) => isEnvFile(n)).map((n) => path8.join(dir, n));
     const files = [...envs, ...migrationFiles(dir)];
     for (const f of files) {
       try {
-        const st = fs6.statSync(f);
+        const st = fs7.statSync(f);
         if (!st.isFile()) continue;
-        const sha1 = st.size <= MAX_HASHED_BYTES ? (0, import_node_crypto2.createHash)("sha1").update(fs6.readFileSync(f)).digest("hex") : "";
+        const sha1 = st.size <= MAX_HASHED_BYTES ? (0, import_node_crypto2.createHash)("sha1").update(fs7.readFileSync(f)).digest("hex") : "";
         out[f] = [st.mtimeMs, st.size, sha1];
       } catch {
       }
@@ -5404,22 +5549,22 @@ function watchedFiles(dirs, migrationsOnly = false) {
   return out;
 }
 function snapshotPath(toolUseId) {
-  return path7.join(stateDir(), (0, import_node_crypto2.createHash)("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
+  return path8.join(stateDir(), (0, import_node_crypto2.createHash)("sha1").update(`${toolUseId}:snapshot`).digest("hex"));
 }
 async function saveShellSnapshot(payload, root, cwd, command) {
   if (!payload.tool_use_id) return;
   try {
-    const dirs = /* @__PURE__ */ new Set([path7.resolve(root), ...nestedSupabaseRoots(root)]);
+    const dirs = /* @__PURE__ */ new Set([path8.resolve(root), ...nestedSupabaseRoots(root)]);
     for (const start of [cwd, ...possibleDirs(command.replace(/\\\n/g, " "), cwd)]) {
       dirs.add(start);
       const sb = findSupabaseRoot(start, root);
       if (sb) dirs.add(sb);
     }
     const files = watchedFiles([...dirs]);
-    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity, path7.dirname(path7.resolve(root, f.file))]);
+    const known = (await checkWatchedFiles(Object.keys(files), root)).map((f) => [f.fingerprint, findingKey(f), f.severity, path8.dirname(path8.resolve(root, f.file))]);
     const snapshot = { root, dirs: [...dirs], files, known };
     ensureStateDir();
-    fs6.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
+    fs7.writeFileSync(snapshotPath(payload.tool_use_id), JSON.stringify(snapshot), { mode: 384 });
   } catch (err) {
     process.stderr.write(`supabase-guardrails: could not record files before the command: ${err?.message ?? String(err)}
 `);
@@ -5429,8 +5574,8 @@ function takeShellSnapshot(payload) {
   if (!payload.tool_use_id) return void 0;
   const file = snapshotPath(payload.tool_use_id);
   try {
-    const snapshot = JSON.parse(fs6.readFileSync(file, "utf8"));
-    fs6.rmSync(file, { force: true });
+    const snapshot = JSON.parse(fs7.readFileSync(file, "utf8"));
+    fs7.rmSync(file, { force: true });
     return snapshot;
   } catch {
     return void 0;
@@ -5439,21 +5584,21 @@ function takeShellSnapshot(payload) {
 async function evaluate(action, root, payload) {
   switch (action.kind) {
     case "write": {
-      const abs = path7.resolve(root, action.filePath);
+      const abs = path8.resolve(root, action.filePath);
       if (!isCheckable(abs)) return void 0;
-      const config = loadConfig(path7.dirname(abs), root);
+      const config = loadConfig(path8.dirname(abs), root);
       const findings = await checkFile(abs, root, action.content);
       const blocking = findings.filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem);
-      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path7.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
+      return { phase: "pre", decision: blocking.length ? "deny" : "allow", findings: blocking, target: toPosix(path8.relative(root, abs)), what: payload.tool_name === "Write" ? "write" : "edit" };
     }
     case "postwrite": {
-      const abs = path7.resolve(root, action.filePath);
-      if (!isCheckable(abs) || !fs6.existsSync(abs)) return void 0;
+      const abs = path8.resolve(root, action.filePath);
+      if (!isCheckable(abs) || !fs7.existsSync(abs)) return void 0;
       const findings = (await checkFile(abs, root, void 0)).filter((f) => f.severity !== "low");
-      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path7.relative(root, abs)), what: "write" };
+      return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: toPosix(path8.relative(root, abs)), what: "write" };
     }
     case "shell": {
-      const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path7.isAbsolute(d)) ?? root;
+      const cwd = [action.cwd, payload.cwd].find((d) => typeof d === "string" && path8.isAbsolute(d)) ?? root;
       const config = configFor(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
@@ -5472,8 +5617,8 @@ async function evaluate(action, root, payload) {
         return !was || !now2 || was[0] !== now2[0] || was[1] !== now2[1] || was[2] !== now2[2];
       });
       if (changed.length === 0) return void 0;
-      const touched = new Set(changed.map((f) => path7.dirname(f)));
-      const recheck = Object.keys(after).filter((f) => touched.has(path7.dirname(f)));
+      const touched = new Set(changed.map((f) => path8.dirname(f)));
+      const recheck = Object.keys(after).filter((f) => touched.has(path8.dirname(f)));
       const now = await checkWatchedFiles(recheck, before.root);
       const rank = (sev) => sev ? SEVERITY_RANK[sev] : SEVERITY_RANK.high;
       const known = before.known ?? [];
@@ -5519,23 +5664,23 @@ function claimOnce(payload, phase) {
   const id = payload.tool_use_id;
   if (!id) return true;
   const dir = stateDir();
-  const lock = path7.join(dir, (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex"));
+  const lock = path8.join(dir, (0, import_node_crypto2.createHash)("sha1").update(`${id}:${phase}`).digest("hex"));
   try {
     ensureStateDir();
     if (Math.random() < 0.05) {
       const cutoff = Date.now() - 36e5;
-      for (const f of fs6.readdirSync(dir)) {
-        const p = path7.join(dir, f);
-        if (fs6.statSync(p).mtimeMs < cutoff) fs6.rmSync(p, { force: true });
+      for (const f of fs7.readdirSync(dir)) {
+        const p = path8.join(dir, f);
+        if (fs7.statSync(p).mtimeMs < cutoff) fs7.rmSync(p, { force: true });
       }
     }
-    fs6.writeFileSync(lock, "", { flag: "wx" });
+    fs7.writeFileSync(lock, "", { flag: "wx" });
     return true;
   } catch (err) {
     if (err.code !== "EEXIST") return true;
     try {
-      if (Date.now() - fs6.statSync(lock).mtimeMs > DEDUPE_WINDOW_MS) {
-        fs6.writeFileSync(lock, "");
+      if (Date.now() - fs7.statSync(lock).mtimeMs > DEDUPE_WINDOW_MS) {
+        fs7.writeFileSync(lock, "");
         return true;
       }
     } catch {
@@ -5595,7 +5740,7 @@ function failOpen(dialect, event, err) {
 function log(file, entry) {
   if (!file) return;
   try {
-    fs6.appendFileSync(file, `${JSON.stringify({ ts: (/* @__PURE__ */ new Date()).toISOString(), ...entry })}
+    fs7.appendFileSync(file, `${JSON.stringify({ ts: (/* @__PURE__ */ new Date()).toISOString(), ...entry })}
 `);
   } catch {
   }
@@ -5636,8 +5781,8 @@ async function runHook(stdin, opts = {}) {
 }
 
 // src/init.ts
-var fs7 = __toESM(require("node:fs"));
-var path8 = __toESM(require("node:path"));
+var fs8 = __toESM(require("node:fs"));
+var path9 = __toESM(require("node:path"));
 
 // src/version.ts
 var VERSION = true ? "0.1.0" : "0.0.0-dev";
@@ -5646,27 +5791,25 @@ var VERSION = true ? "0.1.0" : "0.0.0-dev";
 var START = "<!-- supabase-guardrails:start -->";
 var END = "<!-- supabase-guardrails:end -->";
 function templatesDir() {
-  const candidates = [path8.join(__dirname, "..", "templates"), path8.join(__dirname, "..", "..", "templates")];
-  const found = candidates.find((c) => fs7.existsSync(path8.join(c, "agent-rules.md")));
+  const candidates = [path9.join(__dirname, "..", "templates"), path9.join(__dirname, "..", "..", "templates")];
+  const found = candidates.find((c) => fs8.existsSync(path9.join(c, "agent-rules.md")));
   if (!found) throw new Error("templates/ folder not found next to the CLI");
   return found;
 }
-function readJson(file) {
-  if (!fs7.existsSync(file)) return {};
-  const text = fs7.readFileSync(file, "utf8").trim();
+function readJson2(file) {
+  if (!fs8.existsSync(file)) return {};
+  const text = fs8.readFileSync(file, "utf8").trim();
   return text ? JSON.parse(text) : {};
 }
 function writeJson(file, data) {
-  fs7.mkdirSync(path8.dirname(file), { recursive: true });
-  fs7.writeFileSync(file, `${JSON.stringify(data, null, 2)}
+  fs8.mkdirSync(path9.dirname(file), { recursive: true });
+  fs8.writeFileSync(file, `${JSON.stringify(data, null, 2)}
 `);
 }
 function hookLauncher(cwd, override) {
+  void cwd;
   if (override) return override;
-  const local = path8.join(cwd, "node_modules", "supabase-guardrails", "dist", "cli.cjs");
-  if (fs7.existsSync(local)) return "node node_modules/supabase-guardrails/dist/cli.cjs";
-  const version = VERSION.includes("dev") ? "latest" : VERSION;
-  return `npx --yes supabase-guardrails@${version}`;
+  return "node .supabase-guardrails/hook.cjs";
 }
 function cursorHooksConfig(launcher) {
   const command = `${launcher} hook cursor`;
@@ -5692,15 +5835,84 @@ function claudeHooksConfig(launcher) {
     }
   };
 }
+function copyIfChanged(source, target) {
+  const next = fs8.readFileSync(source);
+  if (fs8.existsSync(target) && fs8.readFileSync(target).equals(next)) return false;
+  fs8.mkdirSync(path9.dirname(target), { recursive: true });
+  if (path9.resolve(source) !== path9.resolve(target)) fs8.copyFileSync(source, target);
+  else fs8.writeFileSync(target, next);
+  return true;
+}
+function distDir() {
+  const candidates = [__dirname, path9.join(__dirname, "..", "dist")];
+  const found = candidates.find((dir) => fs8.existsSync(path9.join(dir, "cli.cjs")) && fs8.existsSync(path9.join(dir, "libpg-query.wasm")));
+  if (!found) throw new Error("dist/cli.cjs and dist/libpg-query.wasm were not found next to the CLI");
+  return found;
+}
+function vendorLauncher(cwd, tpl) {
+  const dir = path9.join(cwd, ".supabase-guardrails");
+  const target = path9.join(dir, "hook.cjs");
+  const existed = fs8.existsSync(target);
+  const changed = copyIfChanged(path9.join(tpl, "hook.cjs"), target);
+  const versionFile = path9.join(dir, "version.json");
+  const versionText = `${JSON.stringify({ version: VERSION }, null, 2)}
+`;
+  let versionChanged = false;
+  if (!fs8.existsSync(versionFile) || fs8.readFileSync(versionFile, "utf8") !== versionText) {
+    fs8.mkdirSync(dir, { recursive: true });
+    fs8.writeFileSync(versionFile, versionText);
+    versionChanged = true;
+  }
+  if (!existed) return "created";
+  return changed || versionChanged ? "updated" : "unchanged";
+}
+function vendorRuntime(cwd) {
+  const source = distDir();
+  const dir = path9.join(cwd, ".supabase-guardrails");
+  const existed = fs8.existsSync(path9.join(dir, "cli.cjs")) && fs8.existsSync(path9.join(dir, "libpg-query.wasm"));
+  let changed = false;
+  for (const name of ["cli.cjs", "libpg-query.wasm"]) {
+    changed = copyIfChanged(path9.join(source, name), path9.join(dir, name)) || changed;
+  }
+  if (!existed) return "created";
+  return changed ? "updated" : "unchanged";
+}
+function gitignoreIgnoresVendor(cwd) {
+  const file = path9.join(cwd, ".gitignore");
+  if (!fs8.existsSync(file)) return false;
+  return fs8.readFileSync(file, "utf8").split(/\r?\n/).map((line) => line.trim()).some((line) => /^\/?\.supabase-guardrails\/?$/.test(line));
+}
+function isOursCommand(command) {
+  return String(command ?? "").includes("supabase-guardrails");
+}
+function upgradeLegacyLauncher(command, launcher) {
+  const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
+  if (hookAt < 0) return command;
+  const prefix = command.slice(0, hookAt);
+  const legacyNodeModules = /node\s+.*node_modules\/supabase-guardrails\/dist\/cli\.cjs/.test(prefix);
+  const legacyNpx = /npx\s+.*supabase-guardrails/.test(prefix);
+  if (!legacyNodeModules && !legacyNpx) return command;
+  return `${launcher} ${command.slice(hookAt)}`;
+}
 function mergeCursorHooks(file, launcher) {
-  const current = readJson(file);
+  const current = readJson2(file);
   const wanted = cursorHooksConfig(launcher);
   current.version ??= 1;
   current.hooks ??= {};
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    if (list.some((h) => String(h.command ?? "").includes("supabase-guardrails"))) continue;
+    let found = false;
+    for (const h of list) {
+      if (!isOursCommand(h.command)) continue;
+      found = true;
+      const next = upgradeLegacyLauncher(String(h.command), launcher);
+      if (next !== h.command) {
+        h.command = next;
+        changed = true;
+      }
+    }
+    if (found) continue;
     list.push(...entries);
     changed = true;
   }
@@ -5709,16 +5921,24 @@ function mergeCursorHooks(file, launcher) {
 }
 var OLD_CLAUDE_MATCHERS = { PostToolUse: ["Write|Edit|MultiEdit"] };
 function mergeClaudeHooks(file, launcher) {
-  const current = readJson(file);
+  const current = readJson2(file);
   const wanted = claudeHooksConfig(launcher);
   current.hooks ??= {};
   let changed = false;
   for (const [event, entries] of Object.entries(wanted.hooks)) {
     const list = current.hooks[event] ??= [];
-    const isOurs = (h) => String(h.command ?? "").includes("supabase-guardrails");
+    const isOurs = (h) => isOursCommand(h.command);
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       for (const m of ours) {
+        for (const h of m.hooks ?? []) {
+          if (!isOurs(h)) continue;
+          const next = upgradeLegacyLauncher(String(h.command), launcher);
+          if (next !== h.command) {
+            h.command = next;
+            changed = true;
+          }
+        }
         if (!OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) continue;
         if (m.hooks.every(isOurs)) {
           m.matcher = entries[0].matcher;
@@ -5741,34 +5961,44 @@ function upsertBlock(file, block) {
 ${block.trim()}
 ${END}
 `;
-  if (!fs7.existsSync(file)) {
-    fs7.writeFileSync(file, wrapped);
+  if (!fs8.existsSync(file)) {
+    fs8.writeFileSync(file, wrapped);
     return "created";
   }
-  const text = fs7.readFileSync(file, "utf8");
+  const text = fs8.readFileSync(file, "utf8");
   const s = text.indexOf(START);
   const e = text.indexOf(END);
   const next = s >= 0 && e > s ? text.slice(0, s) + wrapped.trimEnd() + text.slice(e + END.length) : `${text.trimEnd()}
 
 ${wrapped}`;
   if (next === text) return "unchanged";
-  fs7.writeFileSync(file, next);
+  fs8.writeFileSync(file, next);
   return "updated";
 }
 function runInit(cwd, flags) {
   const chosen = ["cursor", "claude", "rules", "ci"].filter((k) => flags[k]);
   const all = chosen.length === 0;
   const want = (k) => all || chosen.includes(k);
-  const launcher = hookLauncher(cwd, typeof flags["hook-command"] === "string" ? flags["hook-command"] : void 0);
+  const customLauncher = typeof flags["hook-command"] === "string" ? flags["hook-command"] : void 0;
+  const vendor = flags["no-vendor"] !== true && !customLauncher;
+  const launcher = hookLauncher(cwd, customLauncher);
   const tpl = templatesDir();
-  const rules = fs7.readFileSync(path8.join(tpl, "agent-rules.md"), "utf8");
+  const rules = fs8.readFileSync(path9.join(tpl, "agent-rules.md"), "utf8");
   const done = [];
+  if (!customLauncher && (want("cursor") || want("claude"))) {
+    const launcherState = vendorLauncher(cwd, tpl);
+    if (launcherState !== "unchanged") done.push(`.supabase-guardrails/hook.cjs and version.json (${launcherState})`);
+    if (vendor) {
+      const state = vendorRuntime(cwd);
+      if (state !== "unchanged") done.push(`.supabase-guardrails/cli.cjs and libpg-query.wasm (${state})`);
+    }
+  }
   if (want("cursor")) {
-    if (mergeCursorHooks(path8.join(cwd, ".cursor", "hooks.json"), launcher)) done.push(".cursor/hooks.json (agent hooks)");
-    const mdc = path8.join(cwd, ".cursor", "rules", "supabase-db-safety.mdc");
-    if (!fs7.existsSync(mdc)) {
-      fs7.mkdirSync(path8.dirname(mdc), { recursive: true });
-      fs7.writeFileSync(mdc, `---
+    if (mergeCursorHooks(path9.join(cwd, ".cursor", "hooks.json"), launcher)) done.push(".cursor/hooks.json (agent hooks)");
+    const mdc = path9.join(cwd, ".cursor", "rules", "supabase-db-safety.mdc");
+    if (!fs8.existsSync(mdc)) {
+      fs8.mkdirSync(path9.dirname(mdc), { recursive: true });
+      fs8.writeFileSync(mdc, `---
 description: Database safety rules for Supabase/Postgres (RLS, migrations, secrets)
 alwaysApply: true
 ---
@@ -5778,20 +6008,20 @@ ${rules}`);
     }
   }
   if (want("claude")) {
-    const claudeLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
-    if (mergeClaudeHooks(path8.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
+    const claudeLauncher = launcher.startsWith("node .supabase-guardrails/") ? launcher.replace("node .supabase-guardrails/", 'node "$CLAUDE_PROJECT_DIR"/.supabase-guardrails/') : launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
+    if (mergeClaudeHooks(path9.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {
-      const r = upsertBlock(path8.join(cwd, name), rules);
+      const r = upsertBlock(path9.join(cwd, name), rules);
       if (r !== "unchanged") done.push(`${name} (database safety rules, ${r})`);
     }
   }
   if (want("ci")) {
-    const wf = path8.join(cwd, ".github", "workflows", "supabase-guardrails.yml");
-    if (!fs7.existsSync(wf)) {
-      fs7.mkdirSync(path8.dirname(wf), { recursive: true });
-      fs7.copyFileSync(path8.join(tpl, "github-workflow.yml"), wf);
+    const wf = path9.join(cwd, ".github", "workflows", "supabase-guardrails.yml");
+    if (!fs8.existsSync(wf)) {
+      fs8.mkdirSync(path9.dirname(wf), { recursive: true });
+      fs8.copyFileSync(path9.join(tpl, "github-workflow.yml"), wf);
       done.push(".github/workflows/supabase-guardrails.yml (CI)");
     }
   }
@@ -5802,10 +6032,20 @@ ${rules}`);
   }
   console.log(`
 Hooks run: ${launcher} hook ...`);
-  if (launcher.startsWith("npx")) {
-    console.log("Tip: `npm i -D supabase-guardrails` and run init again to make hooks start faster (no npx lookup).");
+  if (vendor) {
+    console.log("The checker is vendored in .supabase-guardrails/. Commit that folder so hooks work in a fresh clone, including cloud agents.");
+  } else if (!customLauncher) {
+    console.log("Using --no-vendor: hooks need npm install before agents start. Cloud agents often do not run it.");
+  }
+  if (launcher.includes("npx") || launcher.includes("node_modules/")) {
+    console.log("Warning: this hook command needs a published npm package or node_modules. It will not work in a clone until install has run.");
+  }
+  if (gitignoreIgnoresVendor(cwd)) {
+    console.log("Warning: .gitignore ignores .supabase-guardrails/. Remove that rule or add a negation, then commit the hook files.");
   }
   console.log("Next: npx supabase-guardrails check    (existing project with many findings? run `baseline` first)");
+  console.log("\nChecking the setup:");
+  runDoctor(cwd);
   return 0;
 }
 
@@ -5820,8 +6060,10 @@ Usage:
       --min-severity high|medium|low      Hide findings below this severity in text output
       --no-baseline                       Report findings that are in the baseline too
   supabase-guardrails baseline [paths...] Record current findings so only new ones are reported
-  supabase-guardrails init [--cursor] [--claude] [--rules] [--ci]
+  supabase-guardrails init [--cursor] [--claude] [--rules] [--ci] [--no-vendor]
                                           Add agent hooks, agent rules and a CI workflow to this project
+                                          (default: vendor the checker in .supabase-guardrails)
+  supabase-guardrails doctor               Check that hooks work in a fresh clone
   supabase-guardrails explain <rule>      Explain a rule for beginners
   supabase-guardrails rules               List all rules
   supabase-guardrails hook [cursor|claude] [--log file]
@@ -5850,17 +6092,17 @@ function severityFlag(v, fallback) {
   return fallback;
 }
 function readStdin(timeoutMs) {
-  return new Promise((resolve7) => {
-    if (process.stdin.isTTY) return resolve7("");
+  return new Promise((resolve9) => {
+    if (process.stdin.isTTY) return resolve9("");
     let data = "";
-    const timer = setTimeout(() => resolve7(data), timeoutMs);
+    const timer = setTimeout(() => resolve9(data), timeoutMs);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (c) => data += c);
     process.stdin.on("end", () => {
       clearTimeout(timer);
-      resolve7(data);
+      resolve9(data);
     });
-    process.stdin.on("error", () => resolve7(data));
+    process.stdin.on("error", () => resolve9(data));
   });
 }
 async function main(argv) {
@@ -5884,12 +6126,12 @@ async function main(argv) {
       if (format === "json") console.log(formatJson(result.findings, { failOn, filesChecked: result.filesChecked }));
       else if (format === "github") {
         const workspace = process.env.GITHUB_WORKSPACE;
-        const rel = workspace ? path9.relative(workspace, cwd).split(path9.sep).join("/") : "";
-        const annotations = formatGithub(result.findings, rel.startsWith("..") ? "" : rel);
+        const rel2 = workspace ? path10.relative(workspace, cwd).split(path10.sep).join("/") : "";
+        const annotations = formatGithub(result.findings, rel2.startsWith("..") ? "" : rel2);
         if (annotations) console.log(annotations);
         console.log(formatText(result.findings, { failOn, filesChecked: result.filesChecked, minSeverity: "medium" }));
         if (process.env.GITHUB_STEP_SUMMARY) {
-          fs8.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${formatMarkdownSummary(result.findings, failOn)}
+          fs9.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${formatMarkdownSummary(result.findings, failOn)}
 `);
         }
       } else {
@@ -5905,10 +6147,10 @@ async function main(argv) {
       const config = loadConfig(cwd);
       const result = await checkTargets(rest, cwd, { config, useBaseline: false });
       const entries = result.findings.filter((f) => !f.ignored).map((f) => ({ ruleId: f.ruleId, severity: f.severity, file: f.file, line: f.line, fingerprint: f.fingerprint, message: f.message }));
-      const file = path9.resolve(config.dir, config.baseline);
-      fs8.writeFileSync(file, `${JSON.stringify({ version: 1, tool: "supabase-guardrails", createdAt: (/* @__PURE__ */ new Date()).toISOString(), findings: entries }, null, 2)}
+      const file = path10.resolve(config.dir, config.baseline);
+      fs9.writeFileSync(file, `${JSON.stringify({ version: 1, tool: "supabase-guardrails", createdAt: (/* @__PURE__ */ new Date()).toISOString(), findings: entries }, null, 2)}
 `);
-      console.log(`Saved ${entries.length} existing finding${entries.length === 1 ? "" : "s"} to ${path9.relative(cwd, file) || file}.`);
+      console.log(`Saved ${entries.length} existing finding${entries.length === 1 ? "" : "s"} to ${path10.relative(cwd, file) || file}.`);
       console.log("From now on `check`, the hooks and CI only report new problems. Commit this file, and fix baselined findings over time.");
       return 0;
     }
@@ -5922,6 +6164,8 @@ async function main(argv) {
     }
     case "init":
       return runInit(cwd, args.flags);
+    case "doctor":
+      return runDoctor(cwd);
     case "explain": {
       const doc = rest[0] ? ruleDocs(rest[0]) : void 0;
       if (!doc) {

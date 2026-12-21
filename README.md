@@ -16,8 +16,8 @@ In your project (any folder with `supabase/migrations`, or plain `.sql` files):
 
 ```bash
 npx supabase-guardrails check          # 1. see what's wrong today (no config needed)
-npx supabase-guardrails init           # 2. add agent hooks, agent rules and a CI workflow
-git add -A && git commit -m "Add database guardrails"   # 3. commit; restart Cursor / Claude Code
+npx supabase-guardrails init           # 2. add hooks, rules, CI and the vendored checker
+git add -A && git commit -m "Add database guardrails"   # 3. commit .supabase-guardrails too; restart the agent
 ```
 
 `check` needs no config: it finds `supabase/config.toml`, the exposed schemas, and which code runs in the browser on its own. `init` only adds files:
@@ -27,6 +27,9 @@ git add -A && git commit -m "Add database guardrails"   # 3. commit; restart Cur
 - `.cursor/rules/supabase-db-safety.mdc`
 - a section in `AGENTS.md` and `CLAUDE.md`
 - `.github/workflows/supabase-guardrails.yml`
+- `.supabase-guardrails/` with the checker the hooks run
+
+The vendored checker is about 1.9 MB. Commit it. Then hooks work in a fresh clone without `npm install`, including cloud agents. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone.
 
 Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 
@@ -113,11 +116,13 @@ The plugin bundles the hooks, the agent rule, a skill (`supabase-db-safety`) and
 ### Project hooks (no plugin, works for everyone who clones the repo)
 
 ```bash
-npm i -D supabase-guardrails     # optional: makes hooks start faster than npx
 npx supabase-guardrails init     # or: init --cursor, --claude, --rules, --ci
+git add .supabase-guardrails .cursor .claude AGENTS.md CLAUDE.md
 ```
 
-Committed project hooks protect every teammate and every agent session, including cloud agents, without anyone installing a plugin.
+`init` copies the checker into `.supabase-guardrails/` and the hooks run it directly with Node. Commit that folder. Project hooks then protect every teammate and every agent session, including cloud agents, without a plugin and without `npm install` after cloning.
+
+Use `--no-vendor` only when your setup always installs npm packages before agents start. That mode keeps the checker in `node_modules`, so it is not enough for cloud agents that skip the install step.
 
 ### CLI
 
@@ -126,6 +131,7 @@ npx supabase-guardrails check [paths...] [--format text|json|github] [--fail-on 
 npx supabase-guardrails baseline          # accept today's findings, report only new ones
 npx supabase-guardrails explain rls_disabled_in_public
 npx supabase-guardrails rules
+npx supabase-guardrails doctor           # check hook files, git tracking, the vendored checker and Node.js
 ```
 
 Exit code 1 means findings at or above `--fail-on` (default `high`) remain.

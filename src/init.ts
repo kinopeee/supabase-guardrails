@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { VERSION } from "./version";
+import { runDoctor } from "./doctor";
 
 const START = "<!-- supabase-guardrails:start -->";
 const END = "<!-- supabase-guardrails:end -->";
@@ -23,13 +24,15 @@ function writeJson(file: string, data: unknown): void {
   fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
 }
 
-/** How a project-level hook should launch the CLI. A local install is fastest; npx works everywhere. */
+/**
+ * How a project-level hook should launch the CLI. The default is a small launcher committed
+ * with the project. It can use the vendored checker before npm install, or node_modules when
+ * the project intentionally uses --no-vendor.
+ */
 export function hookLauncher(cwd: string, override?: string): string {
+  void cwd;
   if (override) return override;
-  const local = path.join(cwd, "node_modules", "supabase-guardrails", "dist", "cli.cjs");
-  if (fs.existsSync(local)) return "node node_modules/supabase-guardrails/dist/cli.cjs";
-  const version = VERSION.includes("dev") ? "latest" : VERSION;
-  return `npx --yes supabase-guardrails@${version}`;
+  return "node .supabase-guardrails/hook.cjs";
 }
 
 export function cursorHooksConfig(launcher: string): any {
@@ -58,6 +61,76 @@ export function claudeHooksConfig(launcher: string): any {
   };
 }
 
+function copyIfChanged(source: string, target: string): boolean {
+  const next = fs.readFileSync(source);
+  if (fs.existsSync(target) && fs.readFileSync(target).equals(next)) return false;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (path.resolve(source) !== path.resolve(target)) fs.copyFileSync(source, target);
+  else fs.writeFileSync(target, next);
+  return true;
+}
+
+function distDir(): string {
+  const candidates = [__dirname, path.join(__dirname, "..", "dist")];
+  const found = candidates.find((dir) => fs.existsSync(path.join(dir, "cli.cjs")) && fs.existsSync(path.join(dir, "libpg-query.wasm")));
+  if (!found) throw new Error("dist/cli.cjs and dist/libpg-query.wasm were not found next to the CLI");
+  return found;
+}
+
+function vendorLauncher(cwd: string, tpl: string): "created" | "updated" | "unchanged" {
+  const dir = path.join(cwd, ".supabase-guardrails");
+  const target = path.join(dir, "hook.cjs");
+  const existed = fs.existsSync(target);
+  const changed = copyIfChanged(path.join(tpl, "hook.cjs"), target);
+  const versionFile = path.join(dir, "version.json");
+  const versionText = `${JSON.stringify({ version: VERSION }, null, 2)}\n`;
+  let versionChanged = false;
+  if (!fs.existsSync(versionFile) || fs.readFileSync(versionFile, "utf8") !== versionText) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(versionFile, versionText);
+    versionChanged = true;
+  }
+  if (!existed) return "created";
+  return changed || versionChanged ? "updated" : "unchanged";
+}
+
+function vendorRuntime(cwd: string): "created" | "updated" | "unchanged" {
+  const source = distDir();
+  const dir = path.join(cwd, ".supabase-guardrails");
+  const existed = fs.existsSync(path.join(dir, "cli.cjs")) && fs.existsSync(path.join(dir, "libpg-query.wasm"));
+  let changed = false;
+  for (const name of ["cli.cjs", "libpg-query.wasm"]) {
+    changed = copyIfChanged(path.join(source, name), path.join(dir, name)) || changed;
+  }
+  if (!existed) return "created";
+  return changed ? "updated" : "unchanged";
+}
+
+function gitignoreIgnoresVendor(cwd: string): boolean {
+  const file = path.join(cwd, ".gitignore");
+  if (!fs.existsSync(file)) return false;
+  return fs
+    .readFileSync(file, "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .some((line) => /^\/?\.supabase-guardrails\/?$/.test(line));
+}
+
+function isOursCommand(command: unknown): boolean {
+  return String(command ?? "").includes("supabase-guardrails");
+}
+
+/** Replace launchers written by older releases, keeping the hook arguments (for example --log). */
+function upgradeLegacyLauncher(command: string, launcher: string): string {
+  const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
+  if (hookAt < 0) return command;
+  const prefix = command.slice(0, hookAt);
+  const legacyNodeModules = /node\s+.*node_modules\/supabase-guardrails\/dist\/cli\.cjs/.test(prefix);
+  const legacyNpx = /npx\s+.*supabase-guardrails/.test(prefix);
+  if (!legacyNodeModules && !legacyNpx) return command;
+  return `${launcher} ${command.slice(hookAt)}`;
+}
+
 function mergeCursorHooks(file: string, launcher: string): boolean {
   const current = readJson(file);
   const wanted = cursorHooksConfig(launcher);
@@ -66,7 +139,17 @@ function mergeCursorHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    if (list.some((h) => String(h.command ?? "").includes("supabase-guardrails"))) continue;
+    let found = false;
+    for (const h of list) {
+      if (!isOursCommand(h.command)) continue;
+      found = true;
+      const next = upgradeLegacyLauncher(String(h.command), launcher);
+      if (next !== h.command) {
+        h.command = next;
+        changed = true;
+      }
+    }
+    if (found) continue;
     list.push(...entries);
     changed = true;
   }
@@ -84,11 +167,19 @@ function mergeClaudeHooks(file: string, launcher: string): boolean {
   let changed = false;
   for (const [event, entries] of Object.entries<any[]>(wanted.hooks)) {
     const list: any[] = (current.hooks[event] ??= []);
-    const isOurs = (h: any): boolean => String(h.command ?? "").includes("supabase-guardrails");
+    const isOurs = (h: any): boolean => isOursCommand(h.command);
     const ours = list.filter((m) => (m.hooks ?? []).some(isOurs));
     if (ours.length > 0) {
       // Entries written by an older version get the new default matcher; edited matchers are kept.
       for (const m of ours) {
+        for (const h of m.hooks ?? []) {
+          if (!isOurs(h)) continue;
+          const next = upgradeLegacyLauncher(String(h.command), launcher);
+          if (next !== h.command) {
+            h.command = next;
+            changed = true;
+          }
+        }
         if (!OLD_CLAUDE_MATCHERS[event]?.includes(m.matcher)) continue;
         if (m.hooks.every(isOurs)) {
           m.matcher = entries[0].matcher;
@@ -128,23 +219,43 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
   const chosen = ["cursor", "claude", "rules", "ci"].filter((k) => flags[k]);
   const all = chosen.length === 0;
   const want = (k: string): boolean => all || chosen.includes(k);
-  const launcher = hookLauncher(cwd, typeof flags["hook-command"] === "string" ? flags["hook-command"] : undefined);
+  const customLauncher = typeof flags["hook-command"] === "string" ? flags["hook-command"] : undefined;
+  const vendor = flags["no-vendor"] !== true && !customLauncher;
+  const launcher = hookLauncher(cwd, customLauncher);
   const tpl = templatesDir();
   const rules = fs.readFileSync(path.join(tpl, "agent-rules.md"), "utf8");
   const done: string[] = [];
+
+  if (!customLauncher && (want("cursor") || want("claude"))) {
+    const launcherState = vendorLauncher(cwd, tpl);
+    if (launcherState !== "unchanged") done.push(`.supabase-guardrails/hook.cjs and version.json (${launcherState})`);
+    if (vendor) {
+      const state = vendorRuntime(cwd);
+      if (state !== "unchanged") done.push(`.supabase-guardrails/cli.cjs and libpg-query.wasm (${state})`);
+    }
+  }
 
   if (want("cursor")) {
     if (mergeCursorHooks(path.join(cwd, ".cursor", "hooks.json"), launcher)) done.push(".cursor/hooks.json (agent hooks)");
     const mdc = path.join(cwd, ".cursor", "rules", "supabase-db-safety.mdc");
     if (!fs.existsSync(mdc)) {
       fs.mkdirSync(path.dirname(mdc), { recursive: true });
-      fs.writeFileSync(mdc, `---\ndescription: Database safety rules for Supabase/Postgres (RLS, migrations, secrets)\nalwaysApply: true\n---\n\n${rules}`);
+      fs.writeFileSync(mdc, `---
+description: Database safety rules for Supabase/Postgres (RLS, migrations, secrets)
+alwaysApply: true
+---
+
+${rules}`);
       done.push(".cursor/rules/supabase-db-safety.mdc (agent rules)");
     }
   }
   if (want("claude")) {
     // Claude Code may run hooks from a subdirectory; CLAUDE_PROJECT_DIR is set by Claude Code and by Cursor.
-    const claudeLauncher = launcher.startsWith("node node_modules/") ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/') : launcher;
+    const claudeLauncher = launcher.startsWith("node .supabase-guardrails/")
+      ? launcher.replace("node .supabase-guardrails/", 'node "$CLAUDE_PROJECT_DIR"/.supabase-guardrails/')
+      : launcher.startsWith("node node_modules/")
+        ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/')
+        : launcher;
     if (mergeClaudeHooks(path.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
@@ -168,9 +279,19 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
     for (const d of done) console.log(`  + ${d}`);
   }
   console.log(`\nHooks run: ${launcher} hook ...`);
-  if (launcher.startsWith("npx")) {
-    console.log("Tip: `npm i -D supabase-guardrails` and run init again to make hooks start faster (no npx lookup).");
+  if (vendor) {
+    console.log("The checker is vendored in .supabase-guardrails/. Commit that folder so hooks work in a fresh clone, including cloud agents.");
+  } else if (!customLauncher) {
+    console.log("Using --no-vendor: hooks need npm install before agents start. Cloud agents often do not run it.");
+  }
+  if (launcher.includes("npx") || launcher.includes("node_modules/")) {
+    console.log("Warning: this hook command needs a published npm package or node_modules. It will not work in a clone until install has run.");
+  }
+  if (gitignoreIgnoresVendor(cwd)) {
+    console.log("Warning: .gitignore ignores .supabase-guardrails/. Remove that rule or add a negation, then commit the hook files.");
   }
   console.log("Next: npx supabase-guardrails check    (existing project with many findings? run `baseline` first)");
+  console.log("\nChecking the setup:");
+  runDoctor(cwd);
   return 0;
 }

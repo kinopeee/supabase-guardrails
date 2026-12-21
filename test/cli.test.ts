@@ -84,6 +84,42 @@ describe("CLI (bundled dist/cli.cjs)", () => {
   });
 });
 
+function git(args: string[], cwd: string): void {
+  const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+}
+
+function commitAll(dir: string): void {
+  git(["init", "-q"], dir);
+  git(["add", "-A"], dir);
+  git(["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init"], dir);
+}
+
+function cloneProject(dir: string): string {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "sbg-clone-"));
+  const clone = path.join(parent, "clone");
+  git(["clone", "-q", `file://${dir}`, clone], parent);
+  return clone;
+}
+
+function cursorWritePayload(root: string, content: string): string {
+  return JSON.stringify({
+    cursor_version: "1.0.0",
+    hook_event_name: "preToolUse",
+    tool_name: "Write",
+    tool_use_id: `test-${Date.now()}-${Math.random()}`,
+    workspace_roots: [root],
+    tool_input: { file_path: path.join(root, "supabase/migrations/20240301000000_x.sql"), content },
+  });
+}
+
+function runHookCommand(root: string, input: string) {
+  const command = JSON.parse(fs.readFileSync(path.join(root, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse[0].command;
+  const started = performance.now();
+  const r = spawnSync(command, { cwd: root, input, encoding: "utf8", shell: true, env: { ...process.env, SUPABASE_GUARDRAILS_STATE_DIR: path.join(root, ".state") } });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr, ms: performance.now() - started };
+}
+
 describe("init", () => {
   it("adds hooks, rules and CI, and is idempotent", () => {
     const dir = copyFixture("good");
@@ -97,8 +133,12 @@ describe("init", () => {
     const cursor = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8"));
     expect(cursor.hooks.stop).toEqual([{ command: "./notify.sh" }]);
     expect(cursor.hooks.preToolUse).toHaveLength(1);
-    expect(cursor.hooks.preToolUse[0].command).toContain("hook cursor");
+    expect(cursor.hooks.preToolUse[0].command).toBe("node .supabase-guardrails/hook.cjs hook cursor");
     expect(cursor.hooks.beforeShellExecution).toHaveLength(1);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "hook.cjs"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "libpg-query.wasm"))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, ".supabase-guardrails", "version.json"), "utf8")).version).toBeTruthy();
 
     const claude = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8"));
     expect(claude.hooks.PreToolUse).toHaveLength(1);
@@ -145,6 +185,126 @@ describe("init", () => {
     expect(post).toHaveLength(2);
     expect(post[0]).toEqual({ matcher: "Write|Edit|MultiEdit", hooks: [theirs] });
     expect(post[1].matcher).toBe("Write|Edit|MultiEdit|Bash");
-    expect(post[1].hooks).toEqual([ours]);
+    expect(post[1].hooks).toHaveLength(1);
+    expect(post[1].hooks[0].type).toBe("command");
+    expect(post[1].hooks[0].command).toBe('node "$CLAUDE_PROJECT_DIR"/.supabase-guardrails/hook.cjs hook claude');
+  });
+
+  it("replaces the vendored checker when init runs again", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init"], dir).code).toBe(0);
+    const vendored = path.join(dir, ".supabase-guardrails", "cli.cjs");
+    fs.writeFileSync(vendored, "old version");
+    expect(cli(["init"], dir).code).toBe(0);
+    expect(fs.readFileSync(vendored)).toEqual(fs.readFileSync(CLI));
+  });
+
+  it("works in a fresh git clone without node_modules", () => {
+    const source = copyFixture("good");
+    expect(cli(["init"], source).code).toBe(0);
+    commitAll(source);
+    const clone = cloneProject(source);
+    expect(fs.existsSync(path.join(clone, "node_modules"))).toBe(false);
+
+    const bad = runHookCommand(clone, cursorWritePayload(clone, "create table public.x (id int);\n"));
+    expect(bad.code).toBe(0);
+    expect(JSON.parse(bad.stdout).permission).toBe("deny");
+    expect(bad.ms).toBeLessThan(1000);
+
+    const fixed = `create table public.x (id int);
+alter table public.x enable row level security;
+create policy "read x" on public.x for select to authenticated using (true);
+`;
+    const good = runHookCommand(clone, cursorWritePayload(clone, fixed));
+    expect(JSON.parse(good.stdout)).toEqual({ permission: "allow" });
+  });
+
+  it("allows the write but tells the agent when the vendored checker is missing", () => {
+    const source = copyFixture("good");
+    cli(["init"], source);
+    commitAll(source);
+    const clone = cloneProject(source);
+    const cliFile = path.join(clone, ".supabase-guardrails", "cli.cjs");
+    const backup = `${cliFile}.off`;
+    fs.renameSync(cliFile, backup);
+    const r = runHookCommand(clone, cursorWritePayload(clone, "create table public.x (id int);\n"));
+    expect(r.code).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.permission).toBe("allow");
+    expect(out.agent_message).toContain("supabase-guardrails is not running");
+    expect(out.agent_message).toContain("Reason:");
+    expect(out.agent_message).toContain("Fix:");
+  });
+
+  it("doctor passes in a committed fresh clone and reports missing or untracked files", () => {
+    const source = copyFixture("good");
+    cli(["init"], source);
+    commitAll(source);
+    const clone = cloneProject(source);
+    const ok = cli(["doctor"], clone);
+    expect(ok.code).toBe(0);
+    expect(ok.stdout).toContain("doctor: no problems found");
+
+    fs.rmSync(path.join(clone, ".supabase-guardrails", "libpg-query.wasm"));
+    const missing = cli(["doctor"], clone);
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toContain(".supabase-guardrails/libpg-query.wasm is missing");
+    expect(missing.stdout).toContain("Fix:");
+    fs.writeFileSync(path.join(clone, ".supabase-guardrails", "libpg-query.wasm"), fs.readFileSync(path.join(source, ".supabase-guardrails", "libpg-query.wasm")));
+
+    git(["rm", "-q", "--cached", ".cursor/hooks.json"], clone);
+    const untracked = cli(["doctor"], clone);
+    expect(untracked.code).toBe(1);
+    expect(untracked.stdout).toContain(".cursor/hooks.json is not tracked by git");
+  });
+
+  it("warns when .gitignore ignores the vendored hook files", () => {
+    const dir = copyFixture("good");
+    fs.writeFileSync(path.join(dir, ".gitignore"), ".supabase-guardrails/\n");
+    const r = cli(["init"], dir);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("Warning: .gitignore ignores .supabase-guardrails/");
+  });
+
+  it("upgrades a legacy node_modules hook command and keeps its arguments", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, ".cursor"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".cursor", "hooks.json"),
+      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: "node node_modules/supabase-guardrails/dist/cli.cjs hook cursor --log hook.log", matcher: "Write" }] } }),
+    );
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    const command = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse[0].command;
+    expect(command).toBe("node .supabase-guardrails/hook.cjs hook cursor --log hook.log");
+  });
+
+  it("--no-vendor installs the launcher without the checker body, and the launcher explains the missing body", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--cursor", "--no-vendor"], dir).code).toBe(0);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "hook.cjs"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(false);
+    const r = runHookCommand(dir, cursorWritePayload(dir, "create table public.x (id int);\n"));
+    const out = JSON.parse(r.stdout);
+    expect(out.permission).toBe("allow");
+    expect(out.agent_message).toContain("npm install");
+  });
+
+  it("returns an allow decision with a visible reason for Claude Code when the checker is missing", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--claude", "--no-vendor"], dir).code).toBe(0);
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse",
+      tool_name: "Write",
+      tool_use_id: "missing-claude",
+      cwd: dir,
+      tool_input: { file_path: path.join(dir, "supabase/migrations/20240301000000_x.sql"), content: "create table public.x (id int);" },
+    });
+    const command = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8")).hooks.PreToolUse[0].hooks[0].command;
+    const r = spawnSync(command, { cwd: dir, input: payload, encoding: "utf8", shell: true, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+    expect(r.status).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.systemMessage).toContain("supabase-guardrails is not running");
+    expect(out.hookSpecificOutput.permissionDecision).toBe("allow");
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain("Fix:");
   });
 });
