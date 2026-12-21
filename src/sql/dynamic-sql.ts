@@ -40,6 +40,7 @@ interface ParamInfo {
   name: string;
   position: number;
   typeName: string;
+  signatureType: string;
   textLike: boolean;
   safeType: boolean;
 }
@@ -141,7 +142,13 @@ function constSqlString(node: any): string | undefined {
   if (!node || typeof node !== "object") return undefined;
   const [kind, n] = variant(node);
   if (kind === "A_Const") return n?.sval ? (n.sval.sval ?? "") : undefined;
-  if (kind === "TypeCast" || kind === "CollateClause") return constSqlString(n?.arg);
+  if (kind === "CollateClause") return constSqlString(n?.arg);
+  if (kind === "TypeCast") {
+    const typeName = n?.typeName;
+    if (typeName?.typmods?.length || typeName?.arrayBounds?.length || (typeName?.typemod ?? -1) >= 0) return undefined;
+    const castType = normalizedType(typeNameFromTypeName(typeName));
+    return ["text", "varchar", "character varying"].includes(castType) ? constSqlString(n?.arg) : undefined;
+  }
   if (kind === "A_Expr") {
     const op = nameList(n.name).join(".").toLowerCase();
     if (op !== "||" && !op.endsWith(".||")) return undefined;
@@ -229,6 +236,7 @@ function evalNode(node: any, env: Env): ValueInfo {
     case "ParamRef":
       return lookupVar(`$${n.number}`, env);
     case "ColumnRef":
+      if ((n?.fields ?? []).length > 1) return UNKNOWN;
       return lookupVar(columnName(n), env);
     case "TypeCast": {
       if (isSafeType(typeNameFromTypeName(n.typeName))) return SAFE;
@@ -414,6 +422,7 @@ function setVariable(env: Env, def: FunctionDef, name: string, value: ValueInfo)
   const key = name.toLowerCase();
   const param = paramFor(def, key);
   const names = param ? [param.name, `$${param.position}`] : [key];
+  if (param && def.datums.filter((d) => names.includes(d.refname)).length > 1) return [];
   const typeName = env.get(key)?.typeName ?? def.datums.find((d) => names.includes(d.refname))?.typeName ?? "";
   const stored = { ...(isSafeType(typeName) ? SAFE : value), typeName };
   for (const n of names) env.set(n, { ...cloneValue(stored), typeName });
@@ -618,50 +627,76 @@ function processList(stmts: any[], env: Env, ctx: Ctx): FlowResult {
     const r = processStmt(obj, cur, ctx);
     cur = r.env;
     for (const w of r.written) written.add(w);
+    if (stmtTerminalKind(obj) !== "none") break;
   }
   return { env: cur, written };
 }
 
-function stmtsDefinitelyReturn(stmts: any[]): boolean {
-  if (!stmts || stmts.length === 0) return false;
-  const [kind, stmt] = statementKind(stmts[stmts.length - 1]);
+type TerminalKind = "none" | "return" | "error";
+
+function stmtTerminalKind(obj: any): TerminalKind {
+  const [kind, stmt] = statementKind(obj);
   switch (kind) {
     case "PLpgSQL_stmt_return":
-    case "PLpgSQL_stmt_return_query":
-      return true;
+      return "return";
     case "PLpgSQL_stmt_raise":
-      return (stmt.elog_level ?? 0) >= 21;
-    case "PLpgSQL_stmt_block":
-      return stmtsDefinitelyReturn(stmt.body ?? []);
+      return (stmt.elog_level ?? 0) >= 21 ? "error" : "none";
+    case "PLpgSQL_stmt_block": {
+      const inner = stmtsTerminalKind(stmt.body ?? []);
+      if (inner !== "error") return inner;
+      const exceptions = stmt.exceptions?.PLpgSQL_exception_block?.exc_list ?? [];
+      if (exceptions.length === 0) return "error";
+      return exceptions.some((item: any) => {
+        const exception = item.PLpgSQL_exception ?? item;
+        return stmtsTerminalKind(exception.action ?? []) === "return";
+      }) ? "return" : "none";
+    }
     case "PLpgSQL_stmt_if": {
-      if (!stmt.else_body) return false;
+      if (!stmt.else_body) return "none";
       const branches = [stmt.then_body ?? [], stmt.else_body ?? []];
       for (const e of stmt.elsif_list ?? []) {
         const elif = e.PLpgSQL_if_elsif ?? e;
         branches.splice(branches.length - 1, 0, elif.stmts ?? []);
       }
-      return branches.every(stmtsDefinitelyReturn);
+      const kinds = branches.map(stmtsTerminalKind);
+      if (kinds.every((k: TerminalKind) => k === "return")) return "return";
+      if (kinds.every((k: TerminalKind) => k === "error")) return "error";
+      return "none";
     }
     case "PLpgSQL_stmt_case": {
       const elseBody = stmt.else_stmts ?? stmt.else_body;
-      if (!elseBody) return false;
+      if (!elseBody) return "none";
       const branches = (stmt.case_when_list ?? stmt.when_clauses ?? []).map((w: any) => (w.PLpgSQL_case_when ?? w.PLpgSQL_when_clause ?? w).stmts ?? []);
       branches.push(elseBody);
-      return branches.every(stmtsDefinitelyReturn);
+      const kinds = branches.map(stmtsTerminalKind);
+      if (kinds.every((k: TerminalKind) => k === "return")) return "return";
+      if (kinds.every((k: TerminalKind) => k === "error")) return "error";
+      return "none";
     }
     default:
-      return false;
+      return "none";
   }
 }
 
-function statementsThroughFirstExit(stmts: any[]): any[] {
-  const out: any[] = [];
+function stmtsTerminalKind(stmts: any[]): TerminalKind {
+  if (!stmts || stmts.length === 0) return "none";
+  return stmtTerminalKind(stmts[stmts.length - 1]);
+}
+
+function stmtsDefinitelyExit(stmts: any[]): boolean {
+  return stmtsTerminalKind(stmts) !== "none";
+}
+
+function splitLoopBody(stmts: any[]): { full: any[]; conditionalPrefix?: any[] } {
+  const full: any[] = [];
+  let conditionalPrefix: any[] | undefined;
   for (const obj of stmts ?? []) {
-    out.push(obj);
     const [kind, stmt] = statementKind(obj);
-    if (kind === "PLpgSQL_stmt_exit" && !stmt.cond) return out;
+    if (kind === "PLpgSQL_stmt_exit" && stmt.cond && conditionalPrefix === undefined) conditionalPrefix = [...full];
+    full.push(obj);
+    if (kind === "PLpgSQL_stmt_exit" && !stmt.cond) break;
   }
-  return out;
+  return { full, conditionalPrefix };
 }
 
 function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
@@ -726,7 +761,7 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
       scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
       const branches: Array<{ flow: FlowResult; returns: boolean }> = [];
       const addBranch = (body: any[]): void => {
-        branches.push({ flow: processList(body, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyReturn(body) });
+        branches.push({ flow: processList(body, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyExit(body) });
       };
       addBranch(stmt.then_body ?? []);
       for (const e of stmt.elsif_list ?? []) {
@@ -748,10 +783,10 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
         const clause = w.PLpgSQL_case_when ?? w.PLpgSQL_when_clause ?? w;
         scanPlExpr(clause.expr, inputEnv, ctx, clause.lineno ?? lineno);
         const body = clause.stmts ?? [];
-        branches.push({ flow: processList(body, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyReturn(body) });
+        branches.push({ flow: processList(body, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyExit(body) });
       }
       const elseBody = stmt.else_stmts ?? stmt.else_body;
-      if (elseBody) branches.push({ flow: processList(elseBody, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyReturn(elseBody) });
+      if (elseBody) branches.push({ flow: processList(elseBody, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyExit(elseBody) });
       else branches.push({ flow: { env: copyEnv(inputEnv), written: new Set() }, returns: false });
       const live = branches.filter((b) => !b.returns).map((b) => b.flow);
       const written = new Set([...new Set(live.flatMap((b) => [...b.written]))]);
@@ -768,19 +803,28 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
       scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
       scanPlExpr(stmt.query, inputEnv, ctx, lineno);
       scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
-      const body = kind === "PLpgSQL_stmt_loop" ? statementsThroughFirstExit(stmt.body ?? []) : (stmt.body ?? []);
+      const parts = splitLoopBody(stmt.body ?? []);
+      const body = parts.full;
       const first = processList(body, copyEnv(inputEnv), ctx);
+      const firstExit = parts.conditionalPrefix ? processList(parts.conditionalPrefix, copyEnv(inputEnv), ctx) : undefined;
       const zeroTrip = { env: copyEnv(inputEnv), written: new Set<string>() };
-      const entryPaths = kind === "PLpgSQL_stmt_loop" ? [first] : [first, zeroTrip];
+      const entryPaths = [first, ...(firstExit ? [firstExit] : []), ...(kind === "PLpgSQL_stmt_loop" ? [] : [zeroTrip])];
       let merged = mergeBranches(inputEnv, entryPaths);
-      let written = new Set(first.written);
+      let written = new Set([...first.written, ...(firstExit ? firstExit.written : [])]);
       if (first.written.size > 0) {
         // Values assigned near the end of one iteration are visible to statements near the start
         // of the next iteration. One extra pass reaches that fixed point for the simple loop-carried
         // assignments this checker handles; exact duplicates are removed before findings are returned.
         const second = processList(body, copyEnv(merged), ctx);
-        merged = mergeBranches(inputEnv, kind === "PLpgSQL_stmt_loop" ? [first, second] : [first, second, zeroTrip]);
-        written = new Set([...written, ...second.written]);
+        const secondExit = parts.conditionalPrefix ? processList(parts.conditionalPrefix, copyEnv(merged), ctx) : undefined;
+        merged = mergeBranches(inputEnv, [
+          first,
+          second,
+          ...(firstExit ? [firstExit] : []),
+          ...(secondExit ? [secondExit] : []),
+          ...(kind === "PLpgSQL_stmt_loop" ? [] : [zeroTrip]),
+        ]);
+        written = new Set([...written, ...second.written, ...(secondExit ? secondExit.written : [])]);
       }
       // Conditional loops may run zero times; bare LOOP always enters, but may still exit early.
       return { env: merged, written };
@@ -808,8 +852,9 @@ function inputParams(node: any): ParamInfo[] {
     if (!["FUNC_PARAM_DEFAULT", "FUNC_PARAM_IN", "FUNC_PARAM_INOUT", "FUNC_PARAM_VARIADIC"].includes(mode)) continue;
     position++;
     const typeName = typeNameFromTypeName(p.argType);
+    const signatureType = `${normalizedType(typeName)}${p.argType?.arrayBounds?.length ? "[]" : ""}`;
     const name = (p.name ?? `$${position}`).toLowerCase();
-    out.push({ name, position, typeName, textLike: isTextType(typeName), safeType: isSafeType(typeName) });
+    out.push({ name, position, typeName, signatureType, textLike: isTextType(typeName), safeType: isSafeType(typeName) });
   }
   return out;
 }
@@ -900,7 +945,7 @@ export function analyzeDynamicSql(candidates: DynamicCandidate[], options: Dynam
       doBlocks.push(def);
       continue;
     }
-    const signature = `${key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() })}(${def.params.map((p) => normalizedType(p.typeName)).join(",")})`;
+    const signature = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
     latestFunctions.set(signature, def);
   }
   const defs = [...latestFunctions.values(), ...doBlocks];
