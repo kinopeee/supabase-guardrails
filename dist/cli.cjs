@@ -508,15 +508,15 @@ var require_libpg_query = __commonJS({
           }
           return parts;
         }, normalize: (path11) => {
-          var isAbsolute2 = PATH.isAbs(path11), trailingSlash = path11.slice(-1) === "/";
-          path11 = PATH.normalizeArray(path11.split("/").filter((p) => !!p), !isAbsolute2).join("/");
-          if (!path11 && !isAbsolute2) {
+          var isAbsolute3 = PATH.isAbs(path11), trailingSlash = path11.slice(-1) === "/";
+          path11 = PATH.normalizeArray(path11.split("/").filter((p) => !!p), !isAbsolute3).join("/");
+          if (!path11 && !isAbsolute3) {
             path11 = ".";
           }
           if (path11 && trailingSlash) {
             path11 += "/";
           }
-          return (isAbsolute2 ? "/" : "") + path11;
+          return (isAbsolute3 ? "/" : "") + path11;
         }, dirname: (path11) => {
           var result = PATH.splitPath(path11), root = result[0], dir = result[1];
           if (!root && !dir) {
@@ -5917,6 +5917,12 @@ function ignoresVendor(cwd) {
   if (!fs5.existsSync(file)) return false;
   return fs5.readFileSync(file, "utf8").split(/\r?\n/).map((line) => line.trim()).some((line) => /^\/?\.supabase-guardrails\/?$/.test(line));
 }
+function hookTarget(cwd, command) {
+  let target = nodeTarget(command, cwd);
+  if (command.includes(".supabase-guardrails/hook.cjs")) target = path6.join(cwd, ".supabase-guardrails", "hook.cjs");
+  if (command.includes(".supabase-guardrails/cli.cjs")) target = path6.join(cwd, ".supabase-guardrails", "cli.cjs");
+  return target;
+}
 function checkLauncherTarget(cwd, command) {
   const out = [];
   if (/\bnpx\b/.test(command) && command.includes("supabase-guardrails")) {
@@ -5926,9 +5932,7 @@ function checkLauncherTarget(cwd, command) {
     });
     return out;
   }
-  let target = nodeTarget(command, cwd);
-  if (command.includes(".supabase-guardrails/hook.cjs")) target = path6.join(cwd, ".supabase-guardrails", "hook.cjs");
-  if (command.includes(".supabase-guardrails/cli.cjs")) target = path6.join(cwd, ".supabase-guardrails", "cli.cjs");
+  const target = hookTarget(cwd, command);
   if (!target) {
     out.push({ level: "WARN", message: `could not verify custom hook command "${command}". Fix: make sure it works in a fresh clone without npm install.` });
     return out;
@@ -5968,20 +5972,30 @@ function inspectProject(cwd) {
   for (const file of existing) {
     const json = readJson(file);
     const ours = collectCommands(json ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
-    if (ours.length > 0) commands.push(...ours);
-    else items.push({ level: "FAIL", message: `${rel(cwd, file)} has no supabase-guardrails hook command. Fix: run supabase-guardrails init.` });
+    commands.push(...ours);
   }
   if (existing.length === 0) {
     items.push({ level: "FAIL", message: "no hook settings file was found. Fix: run supabase-guardrails init and commit .cursor/hooks.json or .claude/settings.json." });
-  } else if (commands.length > 0) {
+  } else if (commands.length === 0) {
+    items.push({ level: "FAIL", message: "the existing hook settings have no supabase-guardrails hook command. Fix: run supabase-guardrails init." });
+  } else {
     items.push({ level: "OK", message: `found ${commands.length} supabase-guardrails hook command${commands.length === 1 ? "" : "s"}.` });
   }
-  for (const command of [...new Set(commands)]) items.push(...checkLauncherTarget(cwd, command));
+  const directTargets = [];
+  for (const command of [...new Set(commands)]) {
+    items.push(...checkLauncherTarget(cwd, command));
+    const target = hookTarget(cwd, command);
+    if (!target || !fs5.existsSync(target)) continue;
+    const targetRel = rel(cwd, target);
+    const insideProject = targetRel !== ".." && !targetRel.startsWith("../") && !path6.isAbsolute(targetRel);
+    if (insideProject && !targetRel.includes("node_modules/")) directTargets.push(targetRel);
+  }
   const git = inGitRepo(cwd);
   if (!git) {
     items.push({ level: "FAIL", message: "this folder is not a git repository. Fix: commit the hook settings and .supabase-guardrails/ so cloud agents receive them." });
   } else {
     const mustTrack = existing.map((file) => rel(cwd, file));
+    mustTrack.push(...directTargets);
     const vendorDir = path6.join(cwd, ".supabase-guardrails");
     if (fs5.existsSync(vendorDir)) {
       for (const name of ["hook.cjs", "cli.cjs", "libpg-query.wasm", "version.json"]) {
@@ -6850,6 +6864,16 @@ function vendorRuntime(cwd) {
   if (!existed) return "created";
   return changed ? "updated" : "unchanged";
 }
+function removeVendoredRuntime(cwd) {
+  let removed = false;
+  for (const name of ["cli.cjs", "libpg-query.wasm"]) {
+    const file = path9.join(cwd, ".supabase-guardrails", name);
+    if (!fs8.existsSync(file)) continue;
+    fs8.rmSync(file, { force: true });
+    removed = true;
+  }
+  return removed;
+}
 function gitignoreIgnoresVendor(cwd) {
   const file = path9.join(cwd, ".gitignore");
   if (!fs8.existsSync(file)) return false;
@@ -6862,10 +6886,10 @@ function upgradeLegacyLauncher(command, launcher) {
   const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
   if (hookAt < 0) return command;
   const prefix = command.slice(0, hookAt);
-  const legacyNodeModules = /node\s+.*node_modules\/supabase-guardrails\/dist\/cli\.cjs/.test(prefix);
-  const legacyNpx = /npx\s+.*supabase-guardrails/.test(prefix);
-  if (!legacyNodeModules && !legacyNpx) return command;
-  return `${launcher} ${command.slice(hookAt)}`;
+  const legacy = /(^|[\s;&|])((?:node\s+\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)|(?:npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*))\s*$/.exec(prefix);
+  if (!legacy) return command;
+  const launchAt = legacy.index + legacy[1].length;
+  return `${prefix.slice(0, launchAt)}${launcher} ${command.slice(hookAt)}`;
 }
 function mergeCursorHooks(file, launcher) {
   const current = readJson2(file);
@@ -6964,6 +6988,8 @@ function runInit(cwd, flags) {
     if (vendor) {
       const state = vendorRuntime(cwd);
       if (state !== "unchanged") done.push(`.supabase-guardrails/cli.cjs and libpg-query.wasm (${state})`);
+    } else if (flags["no-vendor"] === true && removeVendoredRuntime(cwd)) {
+      done.push(".supabase-guardrails/cli.cjs and libpg-query.wasm (removed for --no-vendor)");
     }
   }
   if (want("cursor")) {

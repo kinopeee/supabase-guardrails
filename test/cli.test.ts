@@ -307,4 +307,80 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(out.hookSpecificOutput.permissionDecision).toBe("allow");
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain("Fix:");
   });
+
+  it("does not explicitly approve a Claude Bash command when the checker is missing", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--claude", "--no-vendor"], dir).code).toBe(0);
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_use_id: "missing-claude-bash",
+      cwd: dir,
+      tool_input: { command: "echo test" },
+    });
+    const command = JSON.parse(fs.readFileSync(path.join(dir, ".claude", "settings.json"), "utf8")).hooks.PreToolUse[0].hooks[0].command;
+    const r = spawnSync(command, { cwd: dir, input: payload, encoding: "utf8", shell: true, env: { ...process.env, CLAUDE_PROJECT_DIR: dir } });
+    expect(r.status).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.systemMessage).toContain("supabase-guardrails is not running");
+    expect(out.hookSpecificOutput).toBeUndefined();
+  });
+
+  it("uses a hoisted node_modules checker with --no-vendor", () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "sbg-hoisted-"));
+    const dir = path.join(workspace, "apps", "app");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.cpSync(path.join(FIXTURES, "good"), dir, { recursive: true });
+    expect(cli(["init", "--cursor", "--no-vendor"], dir).code).toBe(0);
+    const dist = path.join(workspace, "node_modules", "supabase-guardrails", "dist");
+    fs.mkdirSync(dist, { recursive: true });
+    for (const name of ["cli.cjs", "libpg-query.wasm"]) fs.copyFileSync(path.join(__dirname, "..", "dist", name), path.join(dist, name));
+    const r = runHookCommand(dir, cursorWritePayload(dir, "create table public.x (id int);\n"));
+    expect(JSON.parse(r.stdout).permission).toBe("deny");
+  });
+
+  it("keeps custom shell steps when upgrading a legacy hook command", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, ".cursor"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".cursor", "hooks.json"),
+      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: "echo prepare && node node_modules/supabase-guardrails/dist/cli.cjs hook cursor --log hook.log", matcher: "Write" }] } }),
+    );
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    const command = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse[0].command;
+    expect(command).toBe("echo prepare && node .supabase-guardrails/hook.cjs hook cursor --log hook.log");
+  });
+
+  it("--no-vendor removes a previously vendored checker", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(true);
+    expect(cli(["init", "--cursor", "--no-vendor"], dir).code).toBe(0);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "libpg-query.wasm"))).toBe(false);
+  });
+
+  it("doctor reports an untracked direct node launcher", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "scripts", "supabase-guardrails-hook.cjs"), "// custom launcher\n");
+    expect(cli(["init", "--cursor", "--hook-command", "node scripts/supabase-guardrails-hook.cjs"], dir).code).toBe(0);
+    git(["init", "-q"], dir);
+    git(["add", ".cursor/hooks.json"], dir);
+    git(["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "hooks"], dir);
+    const r = cli(["doctor"], dir);
+    expect(r.code).toBe(1);
+    expect(r.stdout).toContain("scripts/supabase-guardrails-hook.cjs is not tracked by git");
+  });
+
+  it("doctor accepts a Cursor-only setup beside unrelated Claude settings", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Bash"] } }));
+    commitAll(dir);
+    const r = cli(["doctor"], dir);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("doctor: no problems found");
+  });
 });

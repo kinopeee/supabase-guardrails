@@ -74,6 +74,14 @@ function ignoresVendor(cwd: string): boolean {
     .some((line) => /^\/?\.supabase-guardrails\/?$/.test(line));
 }
 
+function hookTarget(cwd: string, command: string): string | undefined {
+  let target = nodeTarget(command, cwd);
+  // Claude commands use "$CLAUDE_PROJECT_DIR"/path, which shell concatenation makes hard to parse as one word.
+  if (command.includes(".supabase-guardrails/hook.cjs")) target = path.join(cwd, ".supabase-guardrails", "hook.cjs");
+  if (command.includes(".supabase-guardrails/cli.cjs")) target = path.join(cwd, ".supabase-guardrails", "cli.cjs");
+  return target;
+}
+
 function checkLauncherTarget(cwd: string, command: string): Item[] {
   const out: Item[] = [];
   if (/\bnpx\b/.test(command) && command.includes("supabase-guardrails")) {
@@ -83,10 +91,7 @@ function checkLauncherTarget(cwd: string, command: string): Item[] {
     });
     return out;
   }
-  let target = nodeTarget(command, cwd);
-  // Claude commands use "$CLAUDE_PROJECT_DIR"/path, which shell concatenation makes hard to parse as one word.
-  if (command.includes(".supabase-guardrails/hook.cjs")) target = path.join(cwd, ".supabase-guardrails", "hook.cjs");
-  if (command.includes(".supabase-guardrails/cli.cjs")) target = path.join(cwd, ".supabase-guardrails", "cli.cjs");
+  const target = hookTarget(cwd, command);
   if (!target) {
     out.push({ level: "WARN", message: `could not verify custom hook command "${command}". Fix: make sure it works in a fresh clone without npm install.` });
     return out;
@@ -129,22 +134,32 @@ export function inspectProject(cwd: string): DoctorResult {
   for (const file of existing) {
     const json = readJson(file);
     const ours = collectCommands(json ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
-    if (ours.length > 0) commands.push(...ours);
-    else items.push({ level: "FAIL", message: `${rel(cwd, file)} has no supabase-guardrails hook command. Fix: run supabase-guardrails init.` });
+    commands.push(...ours);
   }
   if (existing.length === 0) {
     items.push({ level: "FAIL", message: "no hook settings file was found. Fix: run supabase-guardrails init and commit .cursor/hooks.json or .claude/settings.json." });
-  } else if (commands.length > 0) {
+  } else if (commands.length === 0) {
+    items.push({ level: "FAIL", message: "the existing hook settings have no supabase-guardrails hook command. Fix: run supabase-guardrails init." });
+  } else {
     items.push({ level: "OK", message: `found ${commands.length} supabase-guardrails hook command${commands.length === 1 ? "" : "s"}.` });
   }
 
-  for (const command of [...new Set(commands)]) items.push(...checkLauncherTarget(cwd, command));
+  const directTargets: string[] = [];
+  for (const command of [...new Set(commands)]) {
+    items.push(...checkLauncherTarget(cwd, command));
+    const target = hookTarget(cwd, command);
+    if (!target || !fs.existsSync(target)) continue;
+    const targetRel = rel(cwd, target);
+    const insideProject = targetRel !== ".." && !targetRel.startsWith("../") && !path.isAbsolute(targetRel);
+    if (insideProject && !targetRel.includes("node_modules/")) directTargets.push(targetRel);
+  }
 
   const git = inGitRepo(cwd);
   if (!git) {
     items.push({ level: "FAIL", message: "this folder is not a git repository. Fix: commit the hook settings and .supabase-guardrails/ so cloud agents receive them." });
   } else {
     const mustTrack = existing.map((file) => rel(cwd, file));
+    mustTrack.push(...directTargets);
     const vendorDir = path.join(cwd, ".supabase-guardrails");
     if (fs.existsSync(vendorDir)) {
       for (const name of ["hook.cjs", "cli.cjs", "libpg-query.wasm", "version.json"]) {
