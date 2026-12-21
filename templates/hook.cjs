@@ -9,10 +9,11 @@ const hookIndex = process.argv.indexOf("hook");
 const dialect = hookIndex >= 0 ? process.argv[hookIndex + 1] : process.argv[2];
 const extraArgs = hookIndex >= 0 ? process.argv.slice(hookIndex + 2) : process.argv.slice(3);
 
-const candidates = [
-  path.join(vendorDir, "cli.cjs"),
-  path.join(projectRoot, "node_modules", "supabase-guardrails", "dist", "cli.cjs"),
-];
+const candidates = [path.join(vendorDir, "cli.cjs")];
+for (let dir = projectRoot; ; dir = path.dirname(dir)) {
+  candidates.push(path.join(dir, "node_modules", "supabase-guardrails", "dist", "cli.cjs"));
+  if (path.dirname(dir) === dir) break;
+}
 
 function wasmFor(cli) {
   return path.join(path.dirname(cli), "libpg-query.wasm");
@@ -20,16 +21,20 @@ function wasmFor(cli) {
 
 function missingMessage(cli) {
   const rel = path.relative(projectRoot, cli).split(path.sep).join("/");
-  return `supabase-guardrails is not running. Reason: ${rel} or libpg-query.wasm is missing. Fix: run supabase-guardrails init and commit .supabase-guardrails/, or run npm install if this project uses the node_modules install. The write or command was allowed.`;
+  return `supabase-guardrails is not running. Reason: ${rel} or libpg-query.wasm is missing. Fix: run supabase-guardrails init and commit .supabase-guardrails/, or run npm install if this project uses the node_modules install.`;
 }
 
 function reply(input, message) {
   let event = "";
+  let toolName = "";
   try {
-    event = JSON.parse(input || "{}").hook_event_name || "";
+    const payload = JSON.parse(input || "{}");
+    event = payload.hook_event_name || "";
+    toolName = payload.tool_name || "";
   } catch {}
   const isCursorPost = event === "postToolUse";
   const isClaudePost = event === "PostToolUse" || event === "PostToolUseFailure";
+  const isClaudeWrite = ["Write", "Edit", "MultiEdit"].includes(toolName);
   let out;
   if (dialect === "cursor") {
     out = isCursorPost
@@ -42,14 +47,16 @@ function reply(input, message) {
           systemMessage: message,
           hookSpecificOutput: { hookEventName, additionalContext: message },
         }
-      : {
-          systemMessage: message,
-          hookSpecificOutput: {
-            hookEventName,
-            permissionDecision: "allow",
-            permissionDecisionReason: message,
-          },
-        };
+      : isClaudeWrite
+        ? {
+            systemMessage: message,
+            hookSpecificOutput: {
+              hookEventName,
+              permissionDecision: "allow",
+              permissionDecisionReason: message,
+            },
+          }
+        : { systemMessage: message };
   }
   process.stdout.write(`${JSON.stringify(out)}\n`);
 }

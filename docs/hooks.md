@@ -133,7 +133,7 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
 - **Fails open.** If the checker crashes or receives input it does not understand, it allows the action and logs the error.
   - Cursor gets `{"permission":"allow"}`. Claude Code gets an informational `systemMessage`.
   - SQL that cannot be parsed is reported as low and does not block.
-- **Missing checker.** If the launcher cannot find `cli.cjs` and `libpg-query.wasm`, the action is still allowed. The launcher returns a message that says supabase-guardrails is not running, why, and how to fix it. Cursor receives it in `user_message` and `agent_message`. Claude Code receives `systemMessage` plus hook context where the event supports it.
+- **Missing checker.** If the launcher cannot find `cli.cjs` and `libpg-query.wasm`, it returns a message that says supabase-guardrails is not running, why, and how to fix it. Cursor receives it in `user_message` and `agent_message`. Claude Code explicitly allows only `Write`, `Edit` and `MultiEdit`; for Bash or MCP calls it emits `systemMessage` without approving the call, so Claude Code's normal confirmation still applies.
 - **Check the installation.** Run `npx supabase-guardrails doctor`, or `node .supabase-guardrails/cli.cjs doctor` in a clone. It checks the hook settings, git tracking, the vendored files in a fresh-clone state, and the Node.js version. `init` runs the same check once.
 - **Deduplication.** Cursor also runs Claude Code hooks from `.claude/settings.json`, so one tool call can reach the checker twice. The first call for a `tool_use_id` does the work and the other returns immediately.
   - `beforeShellExecution` is deduplicated separately, because it is the only Cursor event that can ask the user for confirmation.
