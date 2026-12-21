@@ -23,6 +23,27 @@ Details that keep false positives down:
   - `supabase db push` is denied while the migrations contain high findings. `--dry-run` is always allowed.
 - **Medium findings never block** with the default `failOn: "high"`. Neither does anything in `ignorePaths` or anything ignored with a reason.
 
+## Optional: report existing dynamic SQL problems
+
+The write-time hook normally checks only the SQL the agent is writing now. To measure how agents react to existing problems, you can opt in to a one-time notice:
+
+```json
+{
+  "notifyExistingDynamicSql": true
+}
+```
+
+After a `.sql` file write succeeds, the hook checks the project for unrelated `dynamic_sql_injection` findings. It does not block or change the write. If any remain, the agent is told once per session that they exist and that the PR description should mention them. Findings in the baseline stay hidden. To include those as well, set the separate option:
+
+```json
+{
+  "notifyExistingDynamicSql": true,
+  "notifyExistingDynamicSqlIncludeBaseline": true
+}
+```
+
+Both settings default to `false`. When they are off, the extra project scan does not run and hook behavior is unchanged.
+
 ## Files changed by a shell command
 
 A shell command can rewrite a file without the checker seeing the new content. For example:

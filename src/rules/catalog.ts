@@ -112,6 +112,16 @@ export const RULES: RuleInfo[] = [
       "Add `set search_path = ''` to the function definition and write fully qualified names inside it (`public.profiles`, `auth.uid()`). Supabase's Security Advisor flags every function with a mutable search_path as a warning; this checker only reports SECURITY DEFINER functions, where a hijack runs with admin rights.",
   },
   {
+    id: "dynamic_sql_injection",
+    title: "Dynamic SQL executes caller input",
+    severity: "high",
+    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema; medium when the source or schema exposure is uncertain, including calls through helper functions.",
+    category: "functions",
+    why: "This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.",
+    details:
+      "PL/pgSQL can build a SQL string and run it with EXECUTE, RETURN QUERY EXECUTE, or OPEN ... FOR EXECUTE. Values must be passed separately with USING. Table and column names must be quoted with format %I, or better, chosen from fixed allowed strings. Concatenating text arguments, or using format %s for them, lets the caller change the SQL itself.",
+  },
+  {
     id: "drop_table",
     title: "DROP TABLE",
     severity: "high",

@@ -78,6 +78,7 @@ The agent adds the SQL, retries, and the write goes through. This is a real Curs
 | Policy trusts user-editable `user_metadata` | `rls_references_user_metadata` | high |
 | View that bypasses RLS / exposes `auth.users` | `security_definer_view`, `auth_users_exposed` | high |
 | `SECURITY DEFINER` function without `search_path` | `function_search_path_mutable` | medium |
+| PL/pgSQL `EXECUTE` built from caller input | `dynamic_sql_injection` | high / medium |
 | `DROP TABLE`, `DROP COLUMN`, `DROP SCHEMA`, `TRUNCATE` | `drop_table`, `drop_column`, `drop_schema`, `truncate` | high |
 | `DELETE` / `UPDATE` without `WHERE` | `delete_without_where`, `update_without_where` | high / medium |
 | `service_role` or `sb_secret_` key in code or in a `NEXT_PUBLIC_`/`VITE_` variable | `service_role_key_exposed`, `secret_in_public_env` | high |

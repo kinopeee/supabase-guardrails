@@ -59,6 +59,7 @@ create index notes_user_id_idx on public.notes (user_id);
 ## Functions and views
 
 - `security definer` functions: add `set search_path = ''` and schema-qualify every table (`public.profiles`).
+- Dynamic SQL: bind values with `EXECUTE ... USING`, quote identifiers with `format('%I')`, and choose sort fragments from fixed allowed strings.
 - Put them in a private schema when the app does not call them directly.
 - Views in `public`: `create view ... with (security_invoker = true) as ...`. Never expose `auth.users` through a view; copy the shareable columns into `public.profiles` instead.
 
