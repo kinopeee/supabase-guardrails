@@ -290,7 +290,10 @@ create policy "read x" on public.x for select to authenticated using (true);
     fs.writeFileSync(path.join(dir, "unrelated.txt"), "staged");
     git(["add", "unrelated.txt"], dir);
 
-    const init = cli(["init", "--cursor", "--no-vendor", "--hook-command", `node "${launcher}"`], dir);
+    const args = ["init", "--cursor", "--no-vendor", "--hook-command", `node "${launcher}"`];
+    expect(cli(args, dir).code).toBe(0);
+    git(["add", ".cursor/hooks.json"], dir);
+    const init = cli(args, dir);
     expect(init.code).toBe(0);
     const command = init.stdout.match(/^Next: .*fresh clone: (.+)$/m)?.[1];
     expect(command).toBeDefined();

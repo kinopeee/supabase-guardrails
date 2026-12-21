@@ -44,4 +44,5 @@ create function public.run_mixed(q varchar) returns setof json language sql as $
 create function public.mixed_call(p text) returns setof json language plpgsql set search_path = public as $$
 begin
   return query select * from public.run_mixed('select ' || p); -- expect: dynamic_sql_injection:medium
+  perform public.run_mixed('select ' || p), public.run_mixed(('select ' || p)::text); -- expect: dynamic_sql_injection:high
 end $$;

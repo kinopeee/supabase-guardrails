@@ -81,7 +81,7 @@ interface Ctx {
   def: FunctionDef;
   findings: RawFinding[];
   scanHelpers: boolean;
-  helperReports: Set<string>;
+  helperReports: Map<string, RawFinding>;
   blockStack: any[];
 }
 
@@ -966,11 +966,12 @@ function scanHelpersInAst(ast: any, env: Env, ctx: Ctx, lineno: number): void {
     const helperName = uncertainPath ? parts[0] : display(matches[0].q);
     const callerName = ctx.def.kind === "do" ? "anonymous DO block" : display(ctx.def.q);
     const dedupe = `${callerName}|${helperName}|${lineno}`;
-    if (ctx.helperReports.has(dedupe)) return undefined;
-    ctx.helperReports.add(dedupe);
-    ctx.findings.push({
+    const severity = ctx.def.exposed && certain ? "high" : "medium";
+    const previous = ctx.helperReports.get(dedupe);
+    if (previous && (previous.severity === "high" || severity === "medium")) return undefined;
+    ctx.helperReports.set(dedupe, {
       ruleId: "dynamic_sql_injection",
-      severity: ctx.def.exposed && certain ? "high" : "medium",
+      severity,
       file: ctx.def.candidate.loc.file,
       line: lineInFile(ctx.def, lineno),
       anchor: `${ctx.def.candidate.loc.anchor}|helper|${helperName}|${usedIndexes.join(",")}`.toLowerCase().replace(/\s+/g, " "),
@@ -1315,7 +1316,7 @@ function buildEnv(def: FunctionDef): Env {
 function analyzeOne(def: FunctionDef, scanHelpers = false): RawFinding[] {
   const findings: RawFinding[] = [];
   const action = def.pl?.action?.PLpgSQL_stmt_block;
-  const ctx: Ctx = { def, findings, scanHelpers, helperReports: new Set<string>(), blockStack: action ? [action] : [] };
+  const ctx: Ctx = { def, findings, scanHelpers, helperReports: new Map(), blockStack: action ? [action] : [] };
   const previousSearchPath = activeSqlSearchPath;
   activeSqlSearchPath = def.searchPath;
   try {
@@ -1324,7 +1325,7 @@ function analyzeOne(def: FunctionDef, scanHelpers = false): RawFinding[] {
       if (d.defaultVal) scanPlExpr(d.defaultVal, env, ctx, d.lineno ?? 1);
     }
     if (action) processList(action.body ?? [], env, ctx);
-    return findings;
+    return scanHelpers ? [...ctx.helperReports.values()] : findings;
   } finally {
     activeSqlSearchPath = previousSearchPath;
   }

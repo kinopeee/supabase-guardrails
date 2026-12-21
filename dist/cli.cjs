@@ -4819,11 +4819,12 @@ function scanHelpersInAst(ast, env, ctx, lineno) {
     const helperName = uncertainPath ? parts[0] : display(matches[0].q);
     const callerName = ctx.def.kind === "do" ? "anonymous DO block" : display(ctx.def.q);
     const dedupe = `${callerName}|${helperName}|${lineno}`;
-    if (ctx.helperReports.has(dedupe)) return void 0;
-    ctx.helperReports.add(dedupe);
-    ctx.findings.push({
+    const severity = ctx.def.exposed && certain ? "high" : "medium";
+    const previous = ctx.helperReports.get(dedupe);
+    if (previous && (previous.severity === "high" || severity === "medium")) return void 0;
+    ctx.helperReports.set(dedupe, {
       ruleId: "dynamic_sql_injection",
-      severity: ctx.def.exposed && certain ? "high" : "medium",
+      severity,
       file: ctx.def.candidate.loc.file,
       line: lineInFile(ctx.def, lineno),
       anchor: `${ctx.def.candidate.loc.anchor}|helper|${helperName}|${usedIndexes.join(",")}`.toLowerCase().replace(/\s+/g, " "),
@@ -5127,7 +5128,7 @@ function buildEnv(def) {
 function analyzeOne(def, scanHelpers = false) {
   const findings = [];
   const action = def.pl?.action?.PLpgSQL_stmt_block;
-  const ctx = { def, findings, scanHelpers, helperReports: /* @__PURE__ */ new Set(), blockStack: action ? [action] : [] };
+  const ctx = { def, findings, scanHelpers, helperReports: /* @__PURE__ */ new Map(), blockStack: action ? [action] : [] };
   const previousSearchPath = activeSqlSearchPath;
   activeSqlSearchPath = def.searchPath;
   try {
@@ -5136,7 +5137,7 @@ function analyzeOne(def, scanHelpers = false) {
       if (d.defaultVal) scanPlExpr(d.defaultVal, env, ctx, d.lineno ?? 1);
     }
     if (action) processList(action.body ?? [], env, ctx);
-    return findings;
+    return scanHelpers ? [...ctx.helperReports.values()] : findings;
   } finally {
     activeSqlSearchPath = previousSearchPath;
   }
@@ -6252,7 +6253,7 @@ function inGitRepo(cwd) {
 }
 function tracked(cwd, rel2) {
   try {
-    (0, import_node_child_process2.execFileSync)("git", ["ls-files", "--error-unmatch", "--", rel2], { cwd, stdio: "pipe" });
+    (0, import_node_child_process2.execFileSync)("git", ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel2], { cwd, stdio: "pipe" });
     return true;
   } catch {
     return false;
@@ -6320,6 +6321,7 @@ function checkLauncherTarget(cwd, command) {
 function inspectProject(cwd, options = {}) {
   const items = [];
   const untracked = [];
+  const staged = [];
   const major = Number(process.versions.node.split(".")[0]);
   if (major >= 18) items.push({ level: "OK", message: `Node.js ${process.versions.node} satisfies the required >=18.` });
   else items.push({ level: "FAIL", message: `Node.js ${process.versions.node} is too old. Fix: use Node.js 18 or newer.` });
@@ -6363,7 +6365,13 @@ function inspectProject(cwd, options = {}) {
         if (fs5.existsSync(file)) mustTrack.push(rel(cwd, file));
       }
     }
-    for (const file of [...new Set(mustTrack)]) {
+    const files = [...new Set(mustTrack)];
+    if (options.untrackedAsNext && files.length) {
+      const args = ["--literal-pathspecs", "diff", "--cached", "--relative", "--name-only", "-z", "--", ...files];
+      const changed = new Set((0, import_node_child_process2.execFileSync)("git", args, { cwd, encoding: "utf8" }).split("\0"));
+      staged.push(...files.filter((file) => changed.has(file)));
+    }
+    for (const file of files) {
       if (tracked(cwd, file)) items.push({ level: "OK", message: `${file} is tracked by git.` });
       else if (options.untrackedAsNext) untracked.push(file);
       else items.push({ level: "FAIL", message: `${file} is not tracked by git. Fix: git add ${file} and commit it.` });
@@ -6376,7 +6384,7 @@ function inspectProject(cwd, options = {}) {
   const problems = unique.filter((item) => item.level === "FAIL").length;
   const lines = unique.map((item) => `${item.level} ${item.message}`);
   lines.push(problems === 0 ? "doctor: no problems found." : `doctor: ${problems} problem${problems === 1 ? "" : "s"} found.`);
-  return { lines, problems, untracked: [...new Set(untracked)] };
+  return { lines, problems, untracked, staged };
 }
 function shellQuote(file) {
   return /^[A-Za-z0-9_./-]+$/.test(file) ? file : `'${file.replace(/'/g, `'\\''`)}'`;
@@ -6385,8 +6393,9 @@ function runDoctor(cwd, options = {}) {
   const result = inspectProject(cwd, options);
   const summary = result.lines[result.lines.length - 1];
   for (const line of result.lines.slice(0, -1)) console.log(line);
-  if (result.untracked.length > 0) {
-    const paths = result.untracked.sort().map(shellQuote).join(" ");
+  const pending = /* @__PURE__ */ new Set([...result.untracked, ...result.staged]);
+  if (pending.size > 0) {
+    const paths = [...pending].sort().map(shellQuote).join(" ");
     console.log(`Next: commit these files so hooks work in a fresh clone: git --literal-pathspecs add -- ${paths} && git --literal-pathspecs commit -m "Add database guardrails" -- ${paths}`);
   }
   if (summary) console.log(summary);
