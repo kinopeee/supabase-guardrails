@@ -1246,10 +1246,16 @@ function inputParams(node: any): ParamInfo[] {
   return out;
 }
 
-export function createFunctionSignature(node: any): string | undefined {
+export interface FunctionIdentity {
+  nameKey: string;
+  signature: string;
+}
+
+export function createFunctionIdentity(node: any): FunctionIdentity | undefined {
   const q = listToName(nameList(node?.funcname));
   if (!q.name) return undefined;
-  return `${key(q)}(${inputParams(node).map((p) => p.signatureType).join(",")})`;
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${inputParams(node).map((p) => p.signatureType).join(",")})` };
 }
 
 export interface DropFunctionTarget {

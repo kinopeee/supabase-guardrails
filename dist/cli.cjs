@@ -5081,10 +5081,11 @@ function inputParams(node) {
   }
   return out;
 }
-function createFunctionSignature(node) {
+function createFunctionIdentity(node) {
   const q = listToName(nameList(node?.funcname));
   if (!q.name) return void 0;
-  return `${key(q)}(${inputParams(node).map((p) => p.signatureType).join(",")})`;
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${inputParams(node).map((p) => p.signatureType).join(",")})` };
 }
 function dropObjectTarget(object) {
   const withArgs = object?.ObjectWithArgs ?? object;
@@ -5719,14 +5720,14 @@ function analyzeSql(files, options) {
             }
           } else if (n.removeType === "OBJECT_FUNCTION") {
             for (const target of dropFunctionTargets(n)) {
-              const matching = dynamicCandidates.map((candidate, index) => ({ candidate, index, signature: candidate.kind === "function" ? createFunctionSignature(candidate.node) : void 0 })).filter((entry) => entry.signature !== void 0);
+              const matching = dynamicCandidates.map((candidate, index) => ({ candidate, index, identity: candidate.kind === "function" ? createFunctionIdentity(candidate.node) : void 0 })).filter((entry) => entry.identity !== void 0);
               const remove = /* @__PURE__ */ new Set();
               if (target.argsUnspecified) {
-                const sameName = matching.filter((entry) => entry.signature?.startsWith(`${target.nameKey}(`));
-                const signatures = new Set(sameName.map((entry) => entry.signature));
+                const sameName = matching.filter((entry) => entry.identity?.nameKey === target.nameKey);
+                const signatures = new Set(sameName.map((entry) => entry.identity?.signature));
                 if (signatures.size === 1) for (const entry of sameName) remove.add(entry.index);
               } else {
-                for (const entry of matching) if (entry.signature === target.signature) remove.add(entry.index);
+                for (const entry of matching) if (entry.identity?.signature === target.signature) remove.add(entry.index);
               }
               for (const index of [...remove].sort((a, b) => b - a)) dynamicCandidates.splice(index, 1);
             }
