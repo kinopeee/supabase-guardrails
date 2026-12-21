@@ -510,7 +510,7 @@ async function evaluate(action: Action, root: string, payload: any, dialect: Dia
       const sbRoot = findSupabaseRoot(cwd, root);
       const findings =
         action.tool === "apply_migration" && sbRoot
-          ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot })
+          ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot, remoteTarget: true })
           : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);

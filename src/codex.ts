@@ -61,7 +61,7 @@ function update(text: string, body: string[]): string {
 }
 
 /** Check each existing component before reading. New files need not exist yet. */
-export function inProject(root: string, file: string): boolean {
+export function inProject(root: string, file: string, changes?: Patch["files"]): boolean {
   const rel = path.relative(root, file);
   if (path.isAbsolute(rel) || rel === ".." || rel.startsWith(".." + path.sep)) return false;
   let current = root;
@@ -70,6 +70,8 @@ export function inProject(root: string, file: string): boolean {
     const stat = fs.lstatSync(current, { throwIfNoEntry: false });
     if (!stat) break;
     if (stat.isSymbolicLink()) return false;
+    // A preceding deletion can turn this file into the parent of a new path.
+    if (current !== file && !stat.isDirectory()) return changes?.get(current) === null;
     if (current === file && !stat.isFile()) return false;
   }
   return true;
@@ -90,14 +92,14 @@ export function patchFiles(command: string, cwd: string, root: string): Patch {
     if (!header) throw new Error("Invalid apply_patch header");
     const file = path.resolve(cwd, header[2]);
     if (header[1] === "Delete") {
-      if (inProject(root, file)) files.set(file, null);
+      if (inProject(root, file, files)) files.set(file, null);
       continue;
     }
     let target = file;
     if (lines[i]?.startsWith("*** Move to: ")) target = path.resolve(cwd, lines[i++].slice(13));
     const start = i;
     while (i < lines.length && (!lines[i].startsWith("*** ") || lines[i] === "*** End of File")) i++;
-    if (!inProject(root, file) || (target !== file && !inProject(root, target))) {
+    if (!inProject(root, file, files) || (target !== file && !inProject(root, target, files))) {
       process.stderr.write("supabase-guardrails: skipped patch path outside the project or through a link\n");
       continue;
     }

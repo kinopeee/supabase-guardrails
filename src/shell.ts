@@ -64,7 +64,7 @@ export async function analyzeSqlText(
   sql: string,
   cwd: string,
   config: Config,
-  mode: { kind: "adhoc"; label: string } | { kind: "migration"; label: string; supabaseRoot: string },
+  mode: { kind: "adhoc"; label: string } | { kind: "migration"; label: string; supabaseRoot: string; remoteTarget?: boolean },
 ): Promise<Finding[]> {
   if (mode.kind === "adhoc") {
     const virtual = path.join(cwd, "__guardrails_adhoc__.sql");
@@ -85,6 +85,7 @@ export async function analyzeSqlText(
   const res = await runCheck({
     cwd,
     sqlFiles: existing,
+    remoteTarget: mode.remoteTarget,
     otherFiles: [],
     config,
     overrides: new Map([[virtual, sql]]),

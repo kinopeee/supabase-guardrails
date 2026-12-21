@@ -1143,4 +1143,20 @@ describe("Codex CLI PreToolUse", () => {
     const result = await replay("bash", `echo ready\ncd apps/web\napply_patch <<'EOF'\n${patch(add)}\nEOF`);
     expect(result.stdout).toBe("");
   });
+
+  it("checks hosted MCP migrations even when the nested app disables its local API", async () => {
+    const cwd = nestedApp();
+    fs.writeFileSync(path.join(cwd, "supabase/config.toml"), "[api]\nenabled = false\n");
+    const result = await mcp(cwd, VULNERABLE, "apply_migration");
+    expect(result.decision).toBe("deny");
+    expect(result.stdout).toContain("rls_disabled_in_public");
+  });
+
+  it("checks migrations in a patch that replaces a file with a directory", async () => {
+    fs.writeFileSync(path.join(project, "scripts"), "old");
+    const body = `*** Delete File: scripts\n*** Add File: scripts/setup.sh\n+echo ready\n${add}`;
+    const result = await replay("add", patch(body));
+    expect(result.decision).toBe("deny");
+    expect(result.stdout).toContain("rls_disabled_in_public");
+  });
 });

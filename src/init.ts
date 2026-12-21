@@ -294,7 +294,7 @@ ${rules}`);
     current.hooks ??= {};
     const groups: any[] = (current.hooks.PreToolUse ??= []);
     // Codex starts the hook in the session directory, which can be below the Git root.
-    const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel)"/.supabase-guardrails/hook.cjs';
+    const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"/.supabase-guardrails/hook.cjs';
     const command = `${codexLauncher} hook codex`;
     hookCommands.push(command);
     if (!groups.some(group => group.hooks?.some((h: any) => h.command === command))) {

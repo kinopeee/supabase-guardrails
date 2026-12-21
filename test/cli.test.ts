@@ -536,3 +536,14 @@ it("installs Codex alone once and explains trust in init and doctor", () => {
   expect(doctor.code).toBe(0);
   expect(doctor.stdout).toContain("cannot verify trust");
 });
+
+it("runs the generated Codex hook at the project root outside Git", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex without git "));
+  cli(["init", "--codex"], dir);
+  const config = JSON.parse(fs.readFileSync(path.join(dir, ".codex/hooks.json"), "utf8"));
+  const command = config.hooks.PreToolUse[0].hooks[0].command;
+  const input = JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "supabase db reset --linked" } });
+  const result = spawnSync("sh", ["-c", command], { cwd: dir, input, encoding: "utf8" });
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+});

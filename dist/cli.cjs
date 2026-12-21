@@ -6491,7 +6491,7 @@ function update(text, body) {
   if (cursor < lines.length) result.push(lines.slice(cursor).join("\n"));
   return result.concat(appends).join("\n") + "\n";
 }
-function inProject(root, file) {
+function inProject(root, file, changes) {
   const rel2 = path7.relative(root, file);
   if (path7.isAbsolute(rel2) || rel2 === ".." || rel2.startsWith(".." + path7.sep)) return false;
   let current = root;
@@ -6500,6 +6500,7 @@ function inProject(root, file) {
     const stat = fs6.lstatSync(current, { throwIfNoEntry: false });
     if (!stat) break;
     if (stat.isSymbolicLink()) return false;
+    if (current !== file && !stat.isDirectory()) return changes?.get(current) === null;
     if (current === file && !stat.isFile()) return false;
   }
   return true;
@@ -6514,14 +6515,14 @@ function patchFiles(command, cwd, root) {
     if (!header) throw new Error("Invalid apply_patch header");
     const file = path7.resolve(cwd, header[2]);
     if (header[1] === "Delete") {
-      if (inProject(root, file)) files.set(file, null);
+      if (inProject(root, file, files)) files.set(file, null);
       continue;
     }
     let target = file;
     if (lines[i]?.startsWith("*** Move to: ")) target = path7.resolve(cwd, lines[i++].slice(13));
     const start = i;
     while (i < lines.length && (!lines[i].startsWith("*** ") || lines[i] === "*** End of File")) i++;
-    if (!inProject(root, file) || target !== file && !inProject(root, target)) {
+    if (!inProject(root, file, files) || target !== file && !inProject(root, target, files)) {
       process.stderr.write("supabase-guardrails: skipped patch path outside the project or through a link\n");
       continue;
     }
@@ -6765,6 +6766,7 @@ async function analyzeSqlText(sql, cwd, config, mode) {
   const res = await runCheck({
     cwd,
     sqlFiles: existing,
+    remoteTarget: mode.remoteTarget,
     otherFiles: [],
     config,
     overrides: /* @__PURE__ */ new Map([[virtual, sql]]),
@@ -7275,7 +7277,7 @@ async function evaluate(action, root, payload, dialect) {
       const mcpConfig = { ...config, supabase: config.supabase ?? true };
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
       const sbRoot = findSupabaseRoot(cwd, root);
-      const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
+      const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot, remoteTarget: true }) : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
       return {
@@ -7705,7 +7707,7 @@ ${rules}`);
     const current = readJson2(file);
     current.hooks ??= {};
     const groups = current.hooks.PreToolUse ??= [];
-    const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel)"/.supabase-guardrails/hook.cjs';
+    const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"/.supabase-guardrails/hook.cjs';
     const command = `${codexLauncher} hook codex`;
     hookCommands.push(command);
     if (!groups.some((group) => group.hooks?.some((h) => h.command === command))) {
