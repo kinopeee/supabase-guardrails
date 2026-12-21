@@ -318,12 +318,16 @@ function resolveFunctions(parts: string[], args: any[], env: Env, searchPath: Se
   const inSchema = (schema: string) => bestOverloads(activeFunctions.get(`${schema}.${name}`), args, env);
   if (parts.length >= 2) return inSchema(parts[parts.length - 2]);
   if (Array.isArray(searchPath)) {
+    // Earlier schemas hide only identical signatures. Rank all visible overloads together.
+    const visible = new Map<string, RegisteredFunction>();
     for (const schema of searchPath) {
       if (!schema || schema === "$user") continue;
-      const found = inSchema(schema);
-      if (found.length) return found;
+      for (const def of activeFunctions.get(`${schema}.${name}`) ?? []) {
+        const signature = def.params.map((p) => p.signatureType).join(",");
+        if (!visible.has(signature)) visible.set(signature, def);
+      }
     }
-    return [];
+    return bestOverloads([...visible.values()], args, env);
   }
   if (searchPath === undefined) {
     const publicMatches = inSchema("public");

@@ -4237,12 +4237,15 @@ function resolveFunctions(parts, args, env, searchPath) {
   const inSchema = (schema) => bestOverloads(activeFunctions.get(`${schema}.${name}`), args, env);
   if (parts.length >= 2) return inSchema(parts[parts.length - 2]);
   if (Array.isArray(searchPath)) {
+    const visible = /* @__PURE__ */ new Map();
     for (const schema of searchPath) {
       if (!schema || schema === "$user") continue;
-      const found = inSchema(schema);
-      if (found.length) return found;
+      for (const def of activeFunctions.get(`${schema}.${name}`) ?? []) {
+        const signature = def.params.map((p) => p.signatureType).join(",");
+        if (!visible.has(signature)) visible.set(signature, def);
+      }
     }
-    return [];
+    return bestOverloads([...visible.values()], args, env);
   }
   if (searchPath === void 0) {
     const publicMatches = inSchema("public");
