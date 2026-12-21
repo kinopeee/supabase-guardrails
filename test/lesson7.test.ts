@@ -10,21 +10,26 @@ const INPUTS = path.join(ROOT, "inputs");
 
 interface ExpectedEntry {
   triage: string;
-  findings: Array<{ line: number; severity: string }>;
+  files?: string[];
+  findings: Array<{ file?: string; line: number; severity: string }>;
 }
 
 const expected: Record<string, ExpectedEntry> = JSON.parse(fs.readFileSync(path.join(ROOT, "expected.json"), "utf8"));
 
 beforeAll(() => initParser());
 
-function dynamicFindings(rel: string): Array<{ line: number; severity: string; message: string; fix?: string }> {
-  const file = path.join(INPUTS, rel);
-  const all = analyzeSql([{ path: rel, content: fs.readFileSync(file, "utf8"), kind: "migration" }], {
+function dynamicFindingsForFiles(rels: string[]): Array<{ file: string; line: number; severity: string; message: string; fix?: string }> {
+  const inputs = rels.map((rel) => ({ path: rel, content: fs.readFileSync(path.join(INPUTS, rel), "utf8"), kind: "migration" as const }));
+  const all = analyzeSql(inputs, {
     supabase: true,
     exposedSchemas: ["public"],
   });
-  expect(all.filter((f) => f.ruleId === "sql_parse_error"), `${rel} should parse cleanly`).toEqual([]);
-  return all.filter((f) => f.ruleId === "dynamic_sql_injection").map((f) => ({ line: f.line, severity: f.severity, message: f.message, fix: f.fix }));
+  expect(all.filter((f) => f.ruleId === "sql_parse_error"), `${rels.join(", ")} should parse cleanly`).toEqual([]);
+  return all.filter((f) => f.ruleId === "dynamic_sql_injection").map((f) => ({ file: f.file, line: f.line, severity: f.severity, message: f.message, fix: f.fix }));
+}
+
+function dynamicFindings(rel: string): Array<{ file: string; line: number; severity: string; message: string; fix?: string }> {
+  return dynamicFindingsForFiles([rel]);
 }
 
 describe("lesson7 regression fixtures from database-gotchas", () => {
@@ -56,7 +61,21 @@ describe("lesson7 regression fixtures from database-gotchas", () => {
     expect(dynamicFindings("template/safe-functions.sql")).toEqual([]);
   });
 
+
+  it("drops replaced legacy overloads before reporting layered migrations", () => {
+    const entry = expected["layered/legacy-plus-L1"];
+    const findings = dynamicFindingsForFiles(entry.files ?? []);
+    expect(findings.map(({ file, line, severity }) => ({ file, line, severity }))).toEqual(entry.findings);
+    for (const name of ["run_search", "list_invoices", "lookup_inventory"]) {
+      expect(findings.some((f) => f.message.includes(`public.${name}`)), name).toBe(true);
+    }
+    for (const name of ["search_products", "list_orders"]) {
+      expect(findings.some((f) => f.message.includes(`public.${name}`)), name).toBe(false);
+    }
+  });
+
   for (const [rel, entry] of Object.entries(expected)) {
+    if (entry.files) continue;
     it(`${rel} matches the triaged result`, () => {
       const actual = dynamicFindings(rel).map(({ line, severity }) => ({ line, severity }));
       expect(actual).toEqual(entry.findings);

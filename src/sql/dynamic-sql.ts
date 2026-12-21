@@ -1246,6 +1246,29 @@ function inputParams(node: any): ParamInfo[] {
   return out;
 }
 
+export function createFunctionSignature(node: any): string | undefined {
+  const q = listToName(nameList(node?.funcname));
+  if (!q.name) return undefined;
+  return `${key(q)}(${inputParams(node).map((p) => p.signatureType).join(",")})`;
+}
+
+function dropObjectSignature(object: any): string | undefined {
+  const withArgs = object?.ObjectWithArgs ?? object;
+  const q = listToName(nameList(withArgs?.objname));
+  if (!q.name) return undefined;
+  const args = (withArgs?.objargs ?? []).map((raw: any) => {
+    const typeNode = raw?.TypeName ?? raw;
+    const typeName = typeNameFromTypeName(typeNode);
+    return `${normalizedType(typeName)}${typeNode?.arrayBounds?.length ? "[]" : ""}`;
+  });
+  return `${key(q)}(${args.join(",")})`;
+}
+
+export function dropFunctionSignatures(node: any): string[] {
+  if (node?.removeType !== "OBJECT_FUNCTION") return [];
+  return (node.objects ?? []).map(dropObjectSignature).filter((s: string | undefined): s is string => s !== undefined);
+}
+
 function datumList(pl: any): Array<{ refname: string; typeName: string; defaultVal?: any; lineno?: number }> {
   return (pl?.datums ?? [])
     .map((d: any) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec)

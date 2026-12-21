@@ -16,7 +16,7 @@ import {
   strVal,
   type QualifiedName,
 } from "./ast";
-import { analyzeDynamicSql, type DynamicCandidate } from "./dynamic-sql";
+import { analyzeDynamicSql, createFunctionSignature, dropFunctionSignatures, type DynamicCandidate } from "./dynamic-sql";
 import { parseSql, type Statement } from "./parser";
 
 export interface SqlInput {
@@ -410,6 +410,14 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
                 );
               }
               for (const [k, t] of tables) if (t.q.schema === schema) tables.delete(k);
+            }
+          } else if (n.removeType === "OBJECT_FUNCTION") {
+            const dropped = new Set(dropFunctionSignatures(n));
+            for (let i = dynamicCandidates.length - 1; i >= 0; i--) {
+              const candidate = dynamicCandidates[i];
+              if (candidate.kind !== "function") continue;
+              const signature = createFunctionSignature(candidate.node);
+              if (signature && dropped.has(signature)) dynamicCandidates.splice(i, 1);
             }
           }
           break;
