@@ -6982,9 +6982,10 @@ async function evaluate(action, root, payload) {
     }
     case "sql": {
       const config = loadConfig(root);
+      const mcpConfig = { ...config, supabase: config.supabase ?? true };
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
       const sbRoot = findSupabaseRoot(root, root);
-      const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, config, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, config, { kind: "adhoc", label });
+      const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
       return { phase: "pre", decision: decision === "ask" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };
@@ -7128,7 +7129,7 @@ var fs8 = __toESM(require("node:fs"));
 var path9 = __toESM(require("node:path"));
 
 // src/version.ts
-var VERSION = true ? "0.2.1" : "0.0.0-dev";
+var VERSION = true ? "0.2.2" : "0.0.0-dev";
 
 // src/init.ts
 var START = "<!-- supabase-guardrails:start -->";

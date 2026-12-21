@@ -85,6 +85,14 @@ function cursorShell(command: string): string {
   return JSON.stringify(p);
 }
 
+function cursorMcpApplyMigration(root: string, query: string): string {
+  const p = payloadFixture("cursor-preToolUse-MCP-apply_migration.json");
+  p.workspace_roots = [root];
+  p.tool_input = { ...p.tool_input, query };
+  p.tool_use_id = `cursor-${++toolUseCounter}`;
+  return JSON.stringify(p);
+}
+
 function claude(event: "PreToolUse" | "PostToolUse", tool: string, input: Record<string, unknown>): string {
   return JSON.stringify({
     session_id: "s1",
@@ -189,6 +197,15 @@ describe("Cursor hooks (payloads captured from a real Cursor agent)", () => {
     const second = await runHook(payload);
     expect(JSON.parse(first.stdout).permission).toBe("deny");
     expect(JSON.parse(second.stdout).permission).toBe("allow");
+  });
+
+  it("blocks Supabase MCP apply_migration SQL in a cloud-style repository with no local Supabase markers", async () => {
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "sbg-hook-bare-"));
+    const r = await runHook(cursorMcpApplyMigration(bare, "create table public.notes (id bigint generated always as identity primary key, body text);"));
+    const out = JSON.parse(r.stdout);
+    expect(out.permission).toBe("deny");
+    expect(out.agent_message).toContain("rls_disabled_in_public");
+    expect(out.agent_message).toContain("alter table public.notes enable row level security;");
   });
 });
 
