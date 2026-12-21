@@ -1246,6 +1246,42 @@ function inputParams(node: any): ParamInfo[] {
   return out;
 }
 
+export interface FunctionIdentity {
+  nameKey: string;
+  signature: string;
+}
+
+export function createFunctionIdentity(node: any): FunctionIdentity | undefined {
+  const q = listToName(nameList(node?.funcname));
+  if (!q.name) return undefined;
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${inputParams(node).map((p) => p.signatureType).join(",")})` };
+}
+
+export interface DropFunctionTarget {
+  nameKey: string;
+  signature: string;
+  argsUnspecified: boolean;
+}
+
+function dropObjectTarget(object: any): DropFunctionTarget | undefined {
+  const withArgs = object?.ObjectWithArgs ?? object;
+  const q = listToName(nameList(withArgs?.objname));
+  if (!q.name) return undefined;
+  const args = (withArgs?.objargs ?? []).map((raw: any) => {
+    const typeNode = raw?.TypeName ?? raw;
+    const typeName = typeNameFromTypeName(typeNode);
+    return `${normalizedType(typeName)}${typeNode?.arrayBounds?.length ? "[]" : ""}`;
+  });
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${args.join(",")})`, argsUnspecified: withArgs?.args_unspecified === true };
+}
+
+export function dropFunctionTargets(node: any): DropFunctionTarget[] {
+  if (node?.removeType !== "OBJECT_FUNCTION") return [];
+  return (node.objects ?? []).map(dropObjectTarget).filter((t: DropFunctionTarget | undefined): t is DropFunctionTarget => t !== undefined);
+}
+
 function datumList(pl: any): Array<{ refname: string; typeName: string; defaultVal?: any; lineno?: number }> {
   return (pl?.datums ?? [])
     .map((d: any) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec)

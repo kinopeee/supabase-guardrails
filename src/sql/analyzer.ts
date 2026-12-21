@@ -16,7 +16,7 @@ import {
   strVal,
   type QualifiedName,
 } from "./ast";
-import { analyzeDynamicSql, type DynamicCandidate } from "./dynamic-sql";
+import { analyzeDynamicSql, createFunctionIdentity, dropFunctionTargets, type DynamicCandidate } from "./dynamic-sql";
 import { parseSql, type Statement } from "./parser";
 
 export interface SqlInput {
@@ -410,6 +410,21 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
                 );
               }
               for (const [k, t] of tables) if (t.q.schema === schema) tables.delete(k);
+            }
+          } else if (n.removeType === "OBJECT_FUNCTION") {
+            for (const target of dropFunctionTargets(n)) {
+              const matching = dynamicCandidates
+                .map((candidate, index) => ({ candidate, index, identity: candidate.kind === "function" ? createFunctionIdentity(candidate.node) : undefined }))
+                .filter((entry) => entry.identity !== undefined);
+              const remove = new Set<number>();
+              if (target.argsUnspecified) {
+                const sameName = matching.filter((entry) => entry.identity?.nameKey === target.nameKey);
+                const signatures = new Set(sameName.map((entry) => entry.identity?.signature));
+                if (signatures.size === 1) for (const entry of sameName) remove.add(entry.index);
+              } else {
+                for (const entry of matching) if (entry.identity?.signature === target.signature) remove.add(entry.index);
+              }
+              for (const index of [...remove].sort((a, b) => b - a)) dynamicCandidates.splice(index, 1);
             }
           }
           break;

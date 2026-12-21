@@ -5081,6 +5081,28 @@ function inputParams(node) {
   }
   return out;
 }
+function createFunctionIdentity(node) {
+  const q = listToName(nameList(node?.funcname));
+  if (!q.name) return void 0;
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${inputParams(node).map((p) => p.signatureType).join(",")})` };
+}
+function dropObjectTarget(object) {
+  const withArgs = object?.ObjectWithArgs ?? object;
+  const q = listToName(nameList(withArgs?.objname));
+  if (!q.name) return void 0;
+  const args = (withArgs?.objargs ?? []).map((raw) => {
+    const typeNode = raw?.TypeName ?? raw;
+    const typeName = typeNameFromTypeName(typeNode);
+    return `${normalizedType(typeName)}${typeNode?.arrayBounds?.length ? "[]" : ""}`;
+  });
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${args.join(",")})`, argsUnspecified: withArgs?.args_unspecified === true };
+}
+function dropFunctionTargets(node) {
+  if (node?.removeType !== "OBJECT_FUNCTION") return [];
+  return (node.objects ?? []).map(dropObjectTarget).filter((t) => t !== void 0);
+}
 function datumList(pl) {
   return (pl?.datums ?? []).map((d) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec).filter(Boolean).map((d) => ({ refname: String(d.refname ?? "").toLowerCase(), typeName: d.datatype?.PLpgSQL_type?.typname ?? "", defaultVal: d.default_val, lineno: d.lineno }));
 }
@@ -5695,6 +5717,19 @@ function analyzeSql(files, options) {
                 );
               }
               for (const [k, t] of tables) if (t.q.schema === schema) tables.delete(k);
+            }
+          } else if (n.removeType === "OBJECT_FUNCTION") {
+            for (const target of dropFunctionTargets(n)) {
+              const matching = dynamicCandidates.map((candidate, index) => ({ candidate, index, identity: candidate.kind === "function" ? createFunctionIdentity(candidate.node) : void 0 })).filter((entry) => entry.identity !== void 0);
+              const remove = /* @__PURE__ */ new Set();
+              if (target.argsUnspecified) {
+                const sameName = matching.filter((entry) => entry.identity?.nameKey === target.nameKey);
+                const signatures = new Set(sameName.map((entry) => entry.identity?.signature));
+                if (signatures.size === 1) for (const entry of sameName) remove.add(entry.index);
+              } else {
+                for (const entry of matching) if (entry.identity?.signature === target.signature) remove.add(entry.index);
+              }
+              for (const index of [...remove].sort((a, b) => b - a)) dynamicCandidates.splice(index, 1);
             }
           }
           break;
@@ -6982,9 +7017,10 @@ async function evaluate(action, root, payload) {
     }
     case "sql": {
       const config = loadConfig(root);
+      const mcpConfig = { ...config, supabase: config.supabase ?? true };
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
       const sbRoot = findSupabaseRoot(root, root);
-      const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, config, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, config, { kind: "adhoc", label });
+      const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
       return { phase: "pre", decision: decision === "ask" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };
@@ -7128,7 +7164,7 @@ var fs8 = __toESM(require("node:fs"));
 var path9 = __toESM(require("node:path"));
 
 // src/version.ts
-var VERSION = true ? "0.2.1" : "0.0.0-dev";
+var VERSION = true ? "0.2.2" : "0.0.0-dev";
 
 // src/init.ts
 var START = "<!-- supabase-guardrails:start -->";

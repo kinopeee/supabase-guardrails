@@ -410,12 +410,16 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
     }
     case "sql": {
       const config = loadConfig(root);
+      // Cloud preToolUse payloads do not name the MCP server, but this hook only matches the
+      // Supabase-shaped execute_sql/apply_migration tools. Their SQL is headed for a hosted
+      // Supabase project even when the checked-out repository has no local supabase/ directory.
+      const mcpConfig = { ...config, supabase: config.supabase ?? true };
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
       const sbRoot = findSupabaseRoot(root, root);
       const findings =
         action.tool === "apply_migration" && sbRoot
-          ? await analyzeSqlText(action.sql, root, config, { kind: "migration", label, supabaseRoot: sbRoot })
-          : await analyzeSqlText(action.sql, root, config, { kind: "adhoc", label });
+          ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot })
+          : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
       return { phase: "pre", decision: decision === "ask" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };

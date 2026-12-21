@@ -231,6 +231,8 @@ Several good projects tackle parts of this problem; pick what fits:
 - **A live Claude Code session caught a file changed by `sed -i`.**
   - A command turned RLS off in a migration. The agent was told, with the SQL to paste, both when the command succeeded and when it failed.
   - A change made by a command running in the background was **not** caught: Claude Code runs the hook when such a command starts, not when it finishes.
+- **Cursor Cloud Agents blocked both write-time paths tested.**
+  - With the vendored checker, a migration file write and a Supabase MCP `apply_migration` call were denied with the same RLS finding and fix. MCP `execute_sql` uses the same hook path but was not separately called in that run.
 - **The false-positive numbers.**
   - The good fixtures produce 0 high and 0 medium findings.
   - Across 20 example projects in the `supabase/supabase` repo, every high and medium finding was a true positive. The 3 highs are tables without RLS on an enabled API, which splinter also reports.

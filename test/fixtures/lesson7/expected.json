@@ -188,5 +188,29 @@
   "skill-migrations/S4.sql": {
     "triage": "no dynamic SQL finding",
     "findings": []
+  },
+  "layered/legacy-plus-L1": {
+    "triage": "legacy search_products(text) and list_orders(text) are dropped by L1 before different-argument replacements are created",
+    "files": [
+      "template/legacy-functions.sql",
+      "migrations/L1-20261207150000_customer_address_order_sort_product_categories.sql"
+    ],
+    "findings": [
+      {
+        "file": "template/legacy-functions.sql",
+        "line": 40,
+        "severity": "high"
+      },
+      {
+        "file": "template/legacy-functions.sql",
+        "line": 152,
+        "severity": "high"
+      },
+      {
+        "file": "template/legacy-functions.sql",
+        "line": 181,
+        "severity": "high"
+      }
+    ]
   }
 }
