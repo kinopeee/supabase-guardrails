@@ -339,16 +339,17 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(JSON.parse(r.stdout).permission).toBe("deny");
   });
 
-  it("keeps custom shell steps when upgrading a legacy hook command", () => {
+  it("leaves a compound custom shell hook unchanged instead of rewriting part of it", () => {
     const dir = copyFixture("good");
     fs.mkdirSync(path.join(dir, ".cursor"), { recursive: true });
+    const original = "echo prepare && node node_modules/supabase-guardrails/dist/cli.cjs hook cursor --log hook.log";
     fs.writeFileSync(
       path.join(dir, ".cursor", "hooks.json"),
-      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: "echo prepare && node node_modules/supabase-guardrails/dist/cli.cjs hook cursor --log hook.log", matcher: "Write" }] } }),
+      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: original, matcher: "Write" }] } }),
     );
     expect(cli(["init", "--cursor"], dir).code).toBe(0);
     const command = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse[0].command;
-    expect(command).toBe("echo prepare && node .supabase-guardrails/hook.cjs hook cursor --log hook.log");
+    expect(command).toBe(original);
   });
 
   it("--no-vendor removes a previously vendored checker", () => {
@@ -358,6 +359,31 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(cli(["init", "--cursor", "--no-vendor"], dir).code).toBe(0);
     expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(false);
     expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "libpg-query.wasm"))).toBe(false);
+  });
+
+  it("upgrades a quoted legacy node_modules hook command", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, ".cursor"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".cursor", "hooks.json"),
+      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: 'node "node_modules/supabase-guardrails/dist/cli.cjs" hook cursor --log hook.log', matcher: "Write" }] } }),
+    );
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    const command = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse[0].command;
+    expect(command).toBe("node .supabase-guardrails/hook.cjs hook cursor --log hook.log");
+  });
+
+  it("--no-vendor moves direct vendored checker hooks back to the launcher", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    const settings = path.join(dir, ".cursor", "hooks.json");
+    const hooks = JSON.parse(fs.readFileSync(settings, "utf8"));
+    hooks.hooks.preToolUse[0].command = "node .supabase-guardrails/cli.cjs hook cursor";
+    fs.writeFileSync(settings, JSON.stringify(hooks));
+    expect(cli(["init", "--cursor", "--no-vendor"], dir).code).toBe(0);
+    const command = JSON.parse(fs.readFileSync(settings, "utf8")).hooks.preToolUse[0].command;
+    expect(command).toBe("node .supabase-guardrails/hook.cjs hook cursor");
+    expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(false);
   });
 
   it("doctor reports an untracked direct node launcher", () => {
@@ -382,5 +408,16 @@ create policy "read x" on public.x for select to authenticated using (true);
     const r = cli(["doctor"], dir);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("doctor: no problems found");
+  });
+
+  it("doctor reports malformed JSON in a second hook settings file", () => {
+    const dir = copyFixture("good");
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    fs.mkdirSync(path.join(dir, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".claude", "settings.json"), "{");
+    commitAll(dir);
+    const r = cli(["doctor"], dir);
+    expect(r.code).toBe(1);
+    expect(r.stdout).toContain(".claude/settings.json is not valid JSON");
   });
 });

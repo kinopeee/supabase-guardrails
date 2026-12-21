@@ -5870,9 +5870,9 @@ var fs5 = __toESM(require("node:fs"));
 var path6 = __toESM(require("node:path"));
 function readJson(file) {
   try {
-    return JSON.parse(fs5.readFileSync(file, "utf8"));
+    return { value: JSON.parse(fs5.readFileSync(file, "utf8")), malformed: false };
   } catch {
-    return void 0;
+    return { value: void 0, malformed: true };
   }
 }
 function collectCommands(value, out = []) {
@@ -5970,8 +5970,11 @@ function inspectProject(cwd) {
   const existing = configs.filter((file) => fs5.existsSync(file));
   const commands = [];
   for (const file of existing) {
-    const json = readJson(file);
-    const ours = collectCommands(json ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
+    const parsed = readJson(file);
+    if (parsed.malformed) {
+      items.push({ level: "FAIL", message: `${rel(cwd, file)} is not valid JSON. Fix: correct the file, then run supabase-guardrails doctor again.` });
+    }
+    const ours = collectCommands(parsed.value ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
     commands.push(...ours);
   }
   if (existing.length === 0) {
@@ -6886,10 +6889,11 @@ function upgradeLegacyLauncher(command, launcher) {
   const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
   if (hookAt < 0) return command;
   const prefix = command.slice(0, hookAt);
-  const legacy = /(^|[\s;&|])((?:node\s+\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)|(?:npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*))\s*$/.exec(prefix);
-  if (!legacy) return command;
-  const launchAt = legacy.index + legacy[1].length;
-  return `${prefix.slice(0, launchAt)}${launcher} ${command.slice(hookAt)}`;
+  const legacyNodeModules = /^\s*node\s+(?:"[^"]*node_modules\/supabase-guardrails\/dist\/cli\.cjs"|'[^']*node_modules\/supabase-guardrails\/dist\/cli\.cjs'|\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)\s*$/.test(prefix);
+  const directVendored = /^\s*node\s+(?:"[^"]*\.supabase-guardrails\/cli\.cjs"|'[^']*\.supabase-guardrails\/cli\.cjs'|\S*\.supabase-guardrails\/cli\.cjs)\s*$/.test(prefix);
+  const legacyNpx = /^\s*npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*\s*$/.test(prefix);
+  if (!legacyNodeModules && !directVendored && !legacyNpx) return command;
+  return `${launcher} ${command.slice(hookAt)}`;
 }
 function mergeCursorHooks(file, launcher) {
   const current = readJson2(file);

@@ -12,11 +12,11 @@ interface Item {
   message: string;
 }
 
-function readJson(file: string): any | undefined {
+function readJson(file: string): { value: any | undefined; malformed: boolean } {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    return { value: JSON.parse(fs.readFileSync(file, "utf8")), malformed: false };
   } catch {
-    return undefined;
+    return { value: undefined, malformed: true };
   }
 }
 
@@ -132,8 +132,11 @@ export function inspectProject(cwd: string): DoctorResult {
   const existing = configs.filter((file) => fs.existsSync(file));
   const commands: string[] = [];
   for (const file of existing) {
-    const json = readJson(file);
-    const ours = collectCommands(json ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
+    const parsed = readJson(file);
+    if (parsed.malformed) {
+      items.push({ level: "FAIL", message: `${rel(cwd, file)} is not valid JSON. Fix: correct the file, then run supabase-guardrails doctor again.` });
+    }
+    const ours = collectCommands(parsed.value ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
     commands.push(...ours);
   }
   if (existing.length === 0) {
