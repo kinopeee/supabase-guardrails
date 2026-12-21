@@ -139,6 +139,16 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
   - `beforeShellExecution` is deduplicated separately, because it is the only Cursor event that can ask the user for confirmation.
   - Lock files live in `$SUPABASE_GUARDRAILS_STATE_DIR`, which defaults to `<tmp>/supabase-guardrails-hooks-<uid>` (private to your user), and expire after two minutes.
 
+## Cursor Cloud Agents specifics
+
+Cloud agents run the project hooks from `.cursor/hooks.json`, but not every Cursor hook event exists there:
+
+- `beforeMCPExecution` and `afterMCPExecution` do not run in cloud agents. HTTP MCP tools instead reach the generic `preToolUse` / `postToolUse` events with `tool_name` set to `MCP:<tool_name>`.
+- `preToolUse` can deny an HTTP MCP call in a cloud agent. It does not include the MCP server name, so the default matcher uses the Supabase-shaped tool names `execute_sql` and `apply_migration`. MCP SQL is treated as Supabase-bound even when the checkout has no local `supabase/` directory; an explicit `supabase: false` project setting is still respected.
+- Cursor ignores `updated_input` for HTTP MCP tools in cloud agents. `postToolUse` receives redacted output rather than the tool result, so the hook cannot inspect or replace MCP results there.
+- `preToolUse` cannot ask the user; the checker maps an `ask` outcome there to `allow`. Use `beforeShellExecution` for shell commands that need confirmation.
+- Cloud agents can start with read-only exploratory turns in which hooks do not run. They start once the environment is writable.
+
 ## Debugging
 
 Add `--log <file>` to the hook command to append one JSON line per call: event, tool, target, decision, rules and duration. This repository does that in [`.cursor/hooks.json`](../.cursor/hooks.json).
