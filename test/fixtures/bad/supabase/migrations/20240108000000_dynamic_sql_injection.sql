@@ -102,7 +102,7 @@ declare
   v_where text;
 begin
   v_where := '1 = ' || p_name;
-  return query select * from public.run_sql_text('select row_to_json(x) from (select 1 as id) x where ' || v_where); -- expect: dynamic_sql_injection:medium
+  return query select * from public.run_sql_text('select row_to_json(x) from (select 1 as id) x where ' || v_where); -- expect: dynamic_sql_injection:high
 end;
 $$;
 

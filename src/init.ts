@@ -322,6 +322,6 @@ ${rules}`);
   }
   console.log("Next: npx supabase-guardrails check    (existing project with many findings? run `baseline` first)");
   console.log("\nChecking the setup:");
-  runDoctor(cwd);
+  runDoctor(cwd, { untrackedAsNext: true });
   return 0;
 }

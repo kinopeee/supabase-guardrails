@@ -1,6 +1,6 @@
 {
   "name": "supabase-guardrails",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Stops AI agents from writing Supabase migrations without RLS, destructive SQL, and leaked service_role keys. Hooks check every write and explain the fix so the agent corrects itself.",
   "author": {
     "name": "Kinopee"

@@ -5,6 +5,11 @@ import * as path from "node:path";
 export interface DoctorResult {
   lines: string[];
   problems: number;
+  untracked: string[];
+}
+
+interface DoctorOptions {
+  untrackedAsNext?: boolean;
 }
 
 interface Item {
@@ -122,8 +127,9 @@ function checkLauncherTarget(cwd: string, command: string): Item[] {
   return out;
 }
 
-export function inspectProject(cwd: string): DoctorResult {
+export function inspectProject(cwd: string, options: DoctorOptions = {}): DoctorResult {
   const items: Item[] = [];
+  const untracked: string[] = [];
   const major = Number(process.versions.node.split(".")[0]);
   if (major >= 18) items.push({ level: "OK", message: `Node.js ${process.versions.node} satisfies the required >=18.` });
   else items.push({ level: "FAIL", message: `Node.js ${process.versions.node} is too old. Fix: use Node.js 18 or newer.` });
@@ -172,6 +178,7 @@ export function inspectProject(cwd: string): DoctorResult {
     }
     for (const file of [...new Set(mustTrack)]) {
       if (tracked(cwd, file)) items.push({ level: "OK", message: `${file} is tracked by git.` });
+      else if (options.untrackedAsNext) untracked.push(file);
       else items.push({ level: "FAIL", message: `${file} is not tracked by git. Fix: git add ${file} and commit it.` });
     }
   }
@@ -184,11 +191,24 @@ export function inspectProject(cwd: string): DoctorResult {
   const problems = unique.filter((item) => item.level === "FAIL").length;
   const lines = unique.map((item) => `${item.level} ${item.message}`);
   lines.push(problems === 0 ? "doctor: no problems found." : `doctor: ${problems} problem${problems === 1 ? "" : "s"} found.`);
-  return { lines, problems };
+  return { lines, problems, untracked: [...new Set(untracked)] };
 }
 
-export function runDoctor(cwd: string): number {
-  const result = inspectProject(cwd);
-  for (const line of result.lines) console.log(line);
+function commitPaths(files: string[]): string[] {
+  return [...new Set(files.map((file) => file.startsWith(".supabase-guardrails/") ? ".supabase-guardrails" : file))].sort();
+}
+
+function shellQuote(file: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(file) ? file : `'${file.replace(/'/g, `'\\''`)}'`;
+}
+
+export function runDoctor(cwd: string, options: DoctorOptions = {}): number {
+  const result = inspectProject(cwd, options);
+  const summary = result.lines[result.lines.length - 1];
+  for (const line of result.lines.slice(0, -1)) console.log(line);
+  if (result.untracked.length > 0) {
+    console.log(`Next: commit these files so hooks work in a fresh clone: git add ${commitPaths(result.untracked).map(shellQuote).join(" ")} && git commit -m "Add database guardrails"`);
+  }
+  if (summary) console.log(summary);
   return result.problems === 0 ? 0 : 1;
 }
