@@ -4426,13 +4426,26 @@ function fixText(params) {
     `end;`
   ].join("\n");
 }
+function hasShadowedVariableRef(expr, ctx) {
+  const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
+  const parseMode = expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode;
+  const ast = parseExpression(parseMode === 3 ? stripAssignment(text) : text, parseMode === 0);
+  let shadowed = false;
+  walk(ast, (k, v) => {
+    if (k !== "ColumnRef") return void 0;
+    const name = columnName(v);
+    if (name && ctx.def.datums.filter((d) => d.refname === name).length > 1) shadowed = true;
+    return void 0;
+  });
+  return shadowed;
+}
 function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
   if (ctx.helperRegistry) return;
   const value = evalPlExpr(queryExpr, env);
   if (value.risk === "safe") return;
   const sourceNames = [...value.sources];
   const params = ctx.def.params.filter((p) => sourceNames.includes(p.name) || sourceNames.includes(`$${p.position}`));
-  const shadowed = params.some((p) => ctx.def.datums.filter((d) => d.refname === p.name || d.refname === `$${p.position}`).length > 1);
+  const shadowed = params.some((p) => ctx.def.datums.filter((d) => d.refname === p.name || d.refname === `$${p.position}`).length > 1) || hasShadowedVariableRef(queryExpr, ctx);
   const clearText = value.risk === "unsafe" && !shadowed && params.some((p) => p.textLike);
   const exposed = ctx.def.exposed;
   const severity = clearText && exposed ? "high" : "medium";

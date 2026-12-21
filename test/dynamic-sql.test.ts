@@ -828,6 +828,33 @@ $$;
     expect(findings).toEqual([]);
   });
 
+  it("lowers shadowed local findings instead of blocking safe nested SQL", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_shadow_local.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text;
+begin
+  v_sql := 'select ' || p_input;
+  declare v_sql text;
+  begin
+    v_sql := 'select fixed';
+    execute v_sql;
+  end;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.map((f) => f.severity)).toEqual(["medium"]);
+  });
+
   it("matches an executor helper and caller across migration files", () => {
     const findings = analyze([
       {
