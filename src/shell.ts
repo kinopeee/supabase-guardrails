@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { inProject } from "./codex";
 import { activeFindings, runCheck } from "./check";
 import type { Config } from "./config";
-import { findSupabaseRoot, migrationFiles } from "./project";
+import { findSupabaseRoot, migrationFiles, toPosix } from "./project";
 import { ruleInfo } from "./rules/catalog";
 import { SEVERITY_RANK, type Finding, type Severity } from "./types";
 
@@ -19,6 +20,14 @@ export const COMMAND_LABEL = "(shell command)";
 function commandFinding(ruleId: string, message: string, fix: string): Finding {
   const info = ruleInfo(ruleId);
   return { ruleId, severity: info.severity, file: COMMAND_LABEL, line: 0, message, why: info.why, fix, fingerprint: ruleId };
+}
+
+export function migrationDeletion(target: string): Finding {
+  return commandFinding(
+    "migration_file_deleted",
+    `Deletes migration file(s): ${target}`,
+    "If the migration was already applied (locally or remotely), keep the file and write a new migration that reverses it.\nIf it was never applied anywhere, deleting it is fine.",
+  );
 }
 
 export function decide(findings: Finding[], failOn: Severity): Decision {
@@ -55,7 +64,7 @@ export async function analyzeSqlText(
   sql: string,
   cwd: string,
   config: Config,
-  mode: { kind: "adhoc"; label: string } | { kind: "migration"; label: string; supabaseRoot: string },
+  mode: { kind: "adhoc"; label: string } | { kind: "migration"; label: string; supabaseRoot: string; remoteTarget?: boolean },
 ): Promise<Finding[]> {
   if (mode.kind === "adhoc") {
     const virtual = path.join(cwd, "__guardrails_adhoc__.sql");
@@ -76,6 +85,7 @@ export async function analyzeSqlText(
   const res = await runCheck({
     cwd,
     sqlFiles: existing,
+    remoteTarget: mode.remoteTarget,
     otherFiles: [],
     config,
     overrides: new Map([[virtual, sql]]),
@@ -148,7 +158,18 @@ export function effectiveCwd(command: string, cwd: string): string {
   return dirs[dirs.length - 1];
 }
 
-export async function analyzeCommand(command: string, hookCwd: string, config: Config): Promise<Verdict> {
+function migrationWriteTarget(command: string, cwd: string, resolveRelative: boolean): { target: string; append: boolean } | undefined {
+  for (const match of command.matchAll(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]+\.sql)/g)) {
+    const target = path.resolve(cwd, match[1]);
+    const append = match[0].startsWith(">>") || /^tee\s+-a\s/.test(match[0]);
+    // In a Codex session below the Git root the command may only name the file.
+    if (resolveRelative && /\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(target))) return { target, append };
+    if (/supabase\/migrations\/.+\.sql$/.test(match[1])) return { target, append };
+  }
+  return undefined;
+}
+
+export async function analyzeCommand(command: string, hookCwd: string, config: Config, projectRoot?: string): Promise<Verdict> {
   const findings: Finding[] = [];
   const cmd = command.replace(/\\\n/g, " ");
   const cwd = effectiveCwd(cmd, hookCwd);
@@ -166,7 +187,7 @@ export async function analyzeCommand(command: string, hookCwd: string, config: C
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
     const root = findSupabaseRoot(cwd, path.parse(cwd).root);
     if (root) {
-      const res = await runCheck({ cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
+      const res = await runCheck({ cwd: projectRoot ?? cwd, localBaseline: !!projectRoot, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
       if (blocking.length > 0) {
         const list = blocking.slice(0, 8).map((f) => `  - ${f.file}:${f.line} ${f.ruleId}: ${f.message}`).join("\n");
@@ -183,24 +204,31 @@ export async function analyzeCommand(command: string, hookCwd: string, config: C
 
   const deleted = cmd.match(/\b(?:rm|git\s+rm|unlink|del)\b[^;&|\n]*?\bsupabase\/migrations\/[^\s;&|]*/);
   if (deleted) {
-    findings.push(
-      commandFinding(
-        "migration_file_deleted",
-        `Deletes migration file(s): ${deleted[0].trim()}`,
-        "If the migration was already applied (locally or remotely), keep the file and write a new migration that reverses it.\nIf it was never applied anywhere, deleting it is fine.",
-      ),
-    );
+    findings.push(migrationDeletion(deleted[0].trim()));
   }
 
   // Writing a migration through the shell (cat > file <<EOF, tee, echo >>) gets the same check as a file write.
-  const written = cmd.match(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]*supabase\/migrations\/[^\s'";&|]+\.sql)/);
-  if (written) {
-    const target = path.resolve(cwd, written[1]);
+  const write = migrationWriteTarget(cmd, cwd, !!projectRoot);
+  if (write) {
+    const { target, append } = write;
     const root = findSupabaseRoot(path.dirname(target), path.parse(target).root);
     const sql = extractSql(cmd, cwd).join(";\n");
     if (root && sql.trim()) {
-      const label = path.relative(cwd, target).split(path.sep).join("/");
-      findings.push(...(await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root })));
+      if (projectRoot && path.dirname(target) === path.join(root, "supabase", "migrations")) {
+        // A redirect replaces the migration, while >> and tee -a keep its earlier statements.
+        let content = sql;
+        if (append && inProject(projectRoot, target) && fs.existsSync(target)) {
+          content = fs.readFileSync(target, "utf8") + sql;
+        }
+        const res = await runCheck({
+          cwd: projectRoot, config, localBaseline: true, sqlFiles: migrationFiles(root), otherFiles: [],
+          overrides: new Map([[target, content]]), onlyFiles: new Set([target]),
+        });
+        findings.push(...activeFindings(res.findings));
+      } else {
+        const label = toPosix(path.relative(cwd, target));
+        findings.push(...(await analyzeSqlText(sql, cwd, config, { kind: "migration", label, supabaseRoot: root })));
+      }
     }
   } else if (/\b(psql|pgcli)\b|\bsupabase\b[^\n]*\bdb\b|\bdb\s+query\b/.test(cmd)) {
     const sql = extractSql(cmd, cwd).join(";\n");

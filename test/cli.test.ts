@@ -503,3 +503,47 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(r.stdout).toContain(".claude/settings.json is not valid JSON");
   });
 });
+
+it("installs Codex alone once and explains trust in init and doctor", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-init-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  fs.mkdirSync(path.join(dir, ".codex"));
+  const file = path.join(dir, ".codex/hooks.json");
+  const existing = { hooks: [{ type: "command", command: "echo hello" }] };
+  fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [existing] } }));
+  const output = cli(["init", "--codex"], dir).stdout;
+  expect(output).toContain("/hooks");
+  expect(output).toContain("Cursor Cloud Agents");
+  expect(output).toContain("Codex cloud cannot");
+  expect(cli(["init", "--codex"], dir).stdout).toContain("/hooks");
+  const hooks = JSON.parse(fs.readFileSync(file, "utf8")).hooks.PreToolUse;
+  expect(hooks).toHaveLength(2);
+  expect(hooks[0]).toEqual(existing);
+  const command = hooks[1].hooks[0].command;
+  expect(command).toContain(".supabase-guardrails/hook.cjs hook codex");
+  expect(output.split("\n").filter(line => line.startsWith("Hooks run:"))).toEqual([`Hooks run: ${command}`]);
+  const subdir = path.join(dir, "nested");
+  fs.mkdirSync(subdir);
+  const input = JSON.stringify({ cwd: subdir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "supabase db reset --linked" } });
+  const result = execFileSync("sh", ["-c", command], { cwd: subdir, input, encoding: "utf8" });
+  expect(JSON.parse(result).hookSpecificOutput.permissionDecision).toBe("deny");
+  for (const tool of ["Bash", "apply_patch", "mcp__db__execute_sql", "mcp__other__apply_migration"]) {
+    expect(tool).toMatch(new RegExp(hooks[1].matcher));
+  }
+  expect(fs.existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
+  execFileSync("git", ["add", "."], { cwd: dir });
+  const doctor = cli(["doctor"], dir);
+  expect(doctor.code).toBe(0);
+  expect(doctor.stdout).toContain("cannot verify trust");
+});
+
+it("runs the generated Codex hook at the project root outside Git", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex without git "));
+  cli(["init", "--codex"], dir);
+  const config = JSON.parse(fs.readFileSync(path.join(dir, ".codex/hooks.json"), "utf8"));
+  const command = config.hooks.PreToolUse[0].hooks[0].command;
+  const input = JSON.stringify({ cwd: dir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "supabase db reset --linked" } });
+  const result = spawnSync("sh", ["-c", command], { cwd: dir, input, encoding: "utf8" });
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+});

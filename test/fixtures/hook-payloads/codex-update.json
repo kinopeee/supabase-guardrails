@@ -1,0 +1,15 @@
+{
+  "session_id": "session",
+  "turn_id": "turn",
+  "transcript_path": "session.jsonl",
+  "cwd": ".",
+  "hook_event_name": "PreToolUse",
+  "model": "example",
+  "permission_mode": "default",
+  "tool_name": "apply_patch",
+  "tool_input": {
+    "command": "*** Begin Patch\n*** Update File: src/message.ts\n@@\n-export const message = \"ok\";\n+export const message = \"done\";\n*** End Patch"
+  },
+  "tool_use_id": "exec-example",
+  "tool_target_is_remote": false
+}

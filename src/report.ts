@@ -136,7 +136,8 @@ export function formatAgentMessage(
     .slice()
     .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.line - b.line)
     .slice(0, 6);
-  const problems = `${list.length} high-severity database safety problem${list.length === 1 ? "" : "s"}`;
+  const level = list.every(f => f.severity === "high") ? "high-severity " : "";
+  const problems = `${list.length} ${level}database safety problem${list.length === 1 ? "" : "s"}`;
   const next =
     ctx.what === "command" || ctx.what === "SQL"
       ? "Nothing was executed. Follow the fix below: retry only with the corrected version, or stop and tell the user if the fix says the agent should not run this."

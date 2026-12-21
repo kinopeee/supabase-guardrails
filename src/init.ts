@@ -135,7 +135,14 @@ function projectVendoredTarget(prefix: string, cwd: string): boolean {
   const target = /^\s*node\s+(\S+)\s*$/.exec(prefix)?.[1]?.replace(/["']/g, "");
   if (!target) return false;
   const projectChecker = path.resolve(cwd, ".supabase-guardrails", "cli.cjs");
-  if (path.isAbsolute(target)) return path.resolve(target) === projectChecker;
+  if (path.isAbsolute(target)) {
+    if (path.resolve(target) === projectChecker) return true;
+    // macOS can give the same project two prefixes, /var and /private/var.
+    // The CLI itself may already have been removed by --no-vendor.
+    const dir = path.dirname(target);
+    return path.basename(target) === "cli.cjs" && fs.existsSync(dir) &&
+      fs.realpathSync(dir) === path.dirname(projectChecker);
+  }
   let rootedByProjectVar = false;
   let normalized = target.replace(/^\$\{?(?:CLAUDE_PROJECT_DIR|CURSOR_PROJECT_DIR)\}?/, () => {
     rootedByProjectVar = true;
@@ -244,17 +251,18 @@ function upsertBlock(file: string, block: string): "created" | "updated" | "unch
 }
 
 export function runInit(cwd: string, flags: Record<string, string | boolean>): number {
-  const chosen = ["cursor", "claude", "rules", "ci"].filter((k) => flags[k]);
+  const chosen = ["cursor", "claude", "codex", "rules", "ci"].filter((k) => flags[k]);
   const all = chosen.length === 0;
-  const want = (k: string): boolean => all || chosen.includes(k);
+  const want = (k: string): boolean => (all && k !== "codex") || chosen.includes(k);
   const customLauncher = typeof flags["hook-command"] === "string" ? flags["hook-command"] : undefined;
   const vendor = flags["no-vendor"] !== true && !customLauncher;
   const launcher = hookLauncher(cwd, customLauncher);
   const tpl = templatesDir();
   const rules = fs.readFileSync(path.join(tpl, "agent-rules.md"), "utf8");
   const done: string[] = [];
+  const hookCommands: string[] = [];
 
-  if (!customLauncher && (want("cursor") || want("claude"))) {
+  if (!customLauncher && (want("cursor") || want("claude") || want("codex"))) {
     const launcherState = vendorLauncher(cwd, tpl);
     if (launcherState !== "unchanged") done.push(`.supabase-guardrails/hook.cjs and version.json (${launcherState})`);
     if (vendor) {
@@ -266,6 +274,7 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
   }
 
   if (want("cursor")) {
+    hookCommands.push(`${launcher} hook cursor`);
     if (mergeCursorHooks(path.join(cwd, ".cursor", "hooks.json"), launcher)) done.push(".cursor/hooks.json (agent hooks)");
     const mdc = path.join(cwd, ".cursor", "rules", "supabase-db-safety.mdc");
     if (!fs.existsSync(mdc)) {
@@ -279,6 +288,24 @@ ${rules}`);
       done.push(".cursor/rules/supabase-db-safety.mdc (agent rules)");
     }
   }
+  if (want("codex")) {
+    const file = path.join(cwd, ".codex", "hooks.json");
+    const current = readJson(file);
+    current.hooks ??= {};
+    const groups: any[] = (current.hooks.PreToolUse ??= []);
+    // Codex starts the hook in the session directory, which can be below the Git root.
+    const codexLauncher = customLauncher ?? 'node "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"/.supabase-guardrails/hook.cjs';
+    const command = `${codexLauncher} hook codex`;
+    hookCommands.push(command);
+    if (!groups.some(group => group.hooks?.some((h: any) => h.command === command))) {
+      groups.push({
+        matcher: "^(Bash|apply_patch|mcp__.+__(execute_sql|apply_migration))$",
+        hooks: [{ type: "command", command, timeout: 5 }],
+      });
+      writeJson(file, current);
+      done.push(".codex/hooks.json (agent hooks)");
+    }
+  }
   if (want("claude")) {
     // Claude Code may run hooks from a subdirectory; CLAUDE_PROJECT_DIR is set by Claude Code and by Cursor.
     const claudeLauncher = launcher.startsWith("node .supabase-guardrails/")
@@ -286,6 +313,7 @@ ${rules}`);
       : launcher.startsWith("node node_modules/")
         ? launcher.replace("node node_modules/", 'node "$CLAUDE_PROJECT_DIR"/node_modules/')
         : launcher;
+    hookCommands.push(`${claudeLauncher} hook claude`);
     if (mergeClaudeHooks(path.join(cwd, ".claude", "settings.json"), claudeLauncher)) done.push(".claude/settings.json (agent hooks)");
   }
   if (want("rules")) {
@@ -308,10 +336,10 @@ ${rules}`);
     console.log("supabase-guardrails is set up:");
     for (const d of done) console.log(`  + ${d}`);
   }
-  console.log(`\nHooks run: ${launcher} hook ...`);
-  if (vendor) {
-    console.log("The checker is vendored in .supabase-guardrails/. Commit that folder so hooks work in a fresh clone, including cloud agents.");
-  } else if (!customLauncher) {
+  for (const command of hookCommands) console.log(`Hooks run: ${command}`);
+  if (vendor && hookCommands.length) {
+    console.log("Commit .supabase-guardrails/ so hooks work in a fresh clone. Cursor Cloud Agents can run the vendored checker. Codex cloud cannot run local command hooks.");
+  } else if (hookCommands.length && !customLauncher) {
     console.log("Using --no-vendor: hooks need npm install before agents start. Cloud agents often do not run it.");
   }
   if (launcher.includes("npx") || launcher.includes("node_modules/")) {

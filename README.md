@@ -2,7 +2,7 @@
 
 Stop your AI coding agent from shipping a Supabase table without Row Level Security, deleting production data, or leaking the `service_role` key, and have it fix the problem itself.
 
-- **Agent hooks** (Cursor and Claude Code) check every migration, SQL command and env file **as the agent writes it**. High-severity problems are blocked with a plain-English reason and copy-paste SQL, so the agent fixes them and retries.
+- **Agent hooks** (Cursor, Claude Code and local Codex CLI) check supported file edits and SQL commands before the tool runs. A blocked call gives the agent a reason and a suggested fix.
 - **A CLI** checks a project in about half a second. It runs the real PostgreSQL parser and needs no database or Docker.
 - **A GitHub Action** fails pull requests on high-severity findings and annotates the lines.
 
@@ -29,9 +29,9 @@ npx supabase-guardrails init           # 2. add hooks, rules, CI and the vendore
 - `.github/workflows/supabase-guardrails.yml`
 - `.supabase-guardrails/` with the checker the hooks run
 
-The vendored checker is about 1.9 MB. Commit it. Then hooks work in a fresh clone without `npm install`, including cloud agents. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. Right after `init`, files that still need a first commit are grouped into one `Next:` step. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone; there they are failures because the hook files should already be tracked.
+The vendored checker is about 1.9 MB. Commit it. The checker then runs in a fresh clone without `npm install`. [Cursor Cloud Agents](docs/verification.md#confirmed-in-cursor-cloud-agents) ran the vendored checker and blocked unsafe writes. Codex cloud does not run local command hooks. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. Right after `init`, files that still need a first commit are grouped into one `Next:` step. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone; there they are failures because the hook files should already be tracked.
 
-Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
+Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Add `--codex` to install the local Codex hook. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 
 Existing project with many findings? Run `npx supabase-guardrails baseline` once and only new problems will be reported.
 
@@ -114,16 +114,22 @@ The plugin bundles the hooks, the agent rule, a skill (`supabase-db-safety`) and
 /plugin install supabase-guardrails@supabase-guardrails
 ```
 
-### Project hooks (no plugin, works for everyone who clones the repo)
+### Project hooks
 
 ```bash
 npx supabase-guardrails init     # or: init --cursor, --claude, --rules, --ci
 git add .supabase-guardrails .cursor .claude AGENTS.md CLAUDE.md
 ```
 
-`init` copies the checker into `.supabase-guardrails/` and the hooks run it directly with Node. Commit that folder. Project hooks then protect every teammate and every agent session, including cloud agents, without a plugin and without `npm install` after cloning.
+`init` copies the checker into `.supabase-guardrails/` and the hooks run it directly with Node. Commit that folder. The checker can then run without a plugin or `npm install` after cloning.
 
 Use `--no-vendor` only when your setup always installs npm packages before agents start. That mode keeps the checker in `node_modules`, so it is not enough for cloud agents that skip the install step.
+
+### Codex CLI
+
+At the Git root of your app, run `node /path/to/supabase-guardrails/dist/cli.cjs init --codex`. Use the path to your clone of this repo. Commit `.codex/hooks.json` and `.supabase-guardrails/`. Plain `init` leaves Codex settings alone.
+
+Trust the project, then open `/hooks` in Codex and review and trust the hook. Until then it does nothing. The [local hook](docs/hooks.md#codex-cli) checks `apply_patch`, shell commands and SQL in supported MCP calls. It can miss patches it cannot rebuild and file changes hidden inside scripts. It warns about migration deletion by default. Codex cloud orchestration does not run this command hook.
 
 ### CLI
 
@@ -200,7 +206,7 @@ What this project adds:
 The hooks are a fast first check, not the only one. They do not see:
 
 - a file that a background shell command changes after the hook has run;
-- a file changed by a shell command in Cursor (Claude Code checks these after the command);
+- a file changed by a script in Cursor or Codex CLI (Claude Code checks these after the command);
 - SQL that a script sends to the database itself;
 - changes made in the Supabase dashboard.
 
@@ -244,7 +250,7 @@ Several good projects tackle parts of this problem; pick what fits:
 ## Documentation
 
 - [docs/rules.md](docs/rules.md): every rule, why it matters, and bad and good examples.
-- [docs/hooks.md](docs/hooks.md): how the agent hooks work in Cursor and Claude Code, and how to debug them.
+- [docs/hooks.md](docs/hooks.md): how the agent hooks work in Cursor, Claude Code and Codex CLI, and how to debug them.
 - [docs/ci.md](docs/ci.md): the GitHub Action, the npx usage and the Supabase advisors job.
 - [docs/verification.md](docs/verification.md): how this was tested, with the measured results.
 

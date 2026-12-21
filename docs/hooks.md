@@ -4,13 +4,39 @@ Project hooks run a small launcher at `.supabase-guardrails/hook.cjs`. It starts
 
 Commit `.supabase-guardrails/`. Cloud agents often clone the repository without running `npm install`, so the hook files and the vendored checker must both be in git.
 
+## Codex CLI
+
+Run `init --codex` at the Git root. Commit `.codex/hooks.json` and `.supabase-guardrails/`. Start Codex in a trusted project. Open `/hooks`, review the command and trust it. Repeat this after changing the hook. Until then, Codex skips it. `doctor` checks the files and cannot confirm trust.
+
+For a single automated run, `codex exec --dangerously-bypass-hook-trust` skips hook review for **all enabled hooks**. Only use it after reviewing them yourself. It does not grant project trust. `--trust` saves project trust for future runs too.
+
+The local command runs before the tool. It calls `hook.cjs hook codex` and reads the following inputs.
+
+| Tool | Input | Check |
+| --- | --- | --- |
+| `Bash` | `tool_input.command` | The same shell checks as Claude Code before execution |
+| `apply_patch` | Patch text in `tool_input.command` | Rebuild the files in memory and check proposed migrations together |
+| `mcp__<server>__execute_sql` and `mcp__<server>__apply_migration` | `tool_input.query` | Treat SQL as Supabase SQL unless the project sets `supabase: false` |
+
+Codex resolves relative paths from the working directory. It looks for project settings up to the nearest Git root and uses paths relative to that root for the baseline. It also recognizes a baseline generated from the folder of a nested app’s own configuration. Outside Git, the working directory is the root.
+
+Codex checks a patch against the other migrations in the same folder. Removing an RLS setting can cause a new finding on an earlier file. Moving a migration within its folder does not count as deleting it. The patch reader skips paths outside the project and paths through symbolic links.
+
+With the default settings, a patch that adds a medium finding sends the agent advice in `additionalContext`. An existing medium finding that just moves to another line stays quiet. Low findings stay quiet too. The shell check also reads simple `apply_patch` heredocs in Bash commands. It cannot reconstruct a patch built from variables at run time.
+
+A denial sets `hookSpecificOutput.permissionDecision` to `deny`. The reason and fix go in `permissionDecisionReason`. A single blocking finding stops the whole patch. Codex does not support `ask` in `PreToolUse`. A request that would ask, such as deleting a migration, gets a warning in `systemMessage` and advice in `additionalContext`. The hook lets it proceed because the migration may never have run.
+
+If a patch cannot be rebuilt, the checker logs the error and lets the tool run. A crash, timeout or invalid response can also let a tool run. There is no check after a shell command in this setup. A script can change a file without the hook seeing its contents. Cloud orchestration supports only global MCP hooks. It does not run this local command, even for MCP calls.
+
+See [Codex verification](verification.md#codex-cli) for live results and limits. The event table below covers Cursor and Claude Code.
+
 ## What is checked
 
 | Agent action | Cursor event | Claude Code event | Result on a high finding |
 | --- | --- | --- | --- |
 | Write or edit a `.sql`, `.env*` or code file | `preToolUse` (`Write`) | `PreToolUse` (`Write`, `Edit`, `MultiEdit`) | write is denied |
 | Same file after it was written | `postToolUse` | `PostToolUse` | medium findings are added to the agent's context |
-| Shell command (`supabase`, `psql`, `pgcli`, writes into `supabase/migrations`) | `beforeShellExecution` | `PreToolUse` (`Bash`) | command is denied; deleting a migration asks |
+| Shell command (`supabase`, `psql`, `pgcli`, writes into `supabase/migrations`) | `beforeShellExecution` | `PreToolUse` (`Bash`) | command is denied. Cursor and Claude Code ask before deleting a migration. Codex only warns by default |
 | Migration or root `.env*` file changed by a shell command (`sed -i`, `python`, ...) | not checked | `PostToolUse` and `PostToolUseFailure` (`Bash`) | the agent is told to fix the file (`decision: "block"`) |
 | Supabase MCP `execute_sql` / `apply_migration` | `preToolUse` (`MCP:...`) | `PreToolUse` (`mcp__...`) | call is denied |
 
@@ -178,4 +204,4 @@ Things we ran into while testing:
 - `PostToolUse` and `PostToolUseFailure` for `Bash` re-check the files the command changed, and add `decision: "block"` on a high finding (see [Files changed by a shell command](#files-changed-by-a-shell-command)).
 - `init` adds `Bash` to the `PostToolUse` matcher and adds a `PostToolUseFailure` hook for `Bash`. If your `.claude/settings.json` was written by an older version, run `init` again: the default matcher is updated, the missing event is added, and a matcher you edited yourself is left alone.
 
-The shell command checks were run in a live Claude Code session (see [verification](verification.md#claude-code)). Denying a file write and the MCP checks were verified by replaying payloads in the documented format through the same code path, not in a live session.
+Live Claude Code sessions covered shell commands, blocked `Write` calls, a blocked MCP `apply_migration` and an allowed MCP `execute_sql`. See [verification](verification.md#claude-code) for the cases still open.
