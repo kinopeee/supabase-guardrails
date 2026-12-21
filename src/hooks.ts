@@ -2,17 +2,19 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { patchFiles } from "./codex";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { discoverFiles, findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
 import { formatAgentMessage, formatUserMessage } from "./report";
 import { isCodeFile, isEnvFile } from "./secrets/scan";
-import { analyzeCommand, analyzeSqlText, decide, possibleDirs, type Decision } from "./shell";
+import { analyzeCommand, analyzeSqlText, decide, migrationDeletion, possibleDirs, type Decision } from "./shell";
 import { SEVERITY_RANK, type Finding } from "./types";
 
-export type Dialect = "cursor" | "claude";
+export type Dialect = "cursor" | "claude" | "codex";
 
 type Action =
+  | { kind: "patch"; files: Map<string, string | null> }
   | { kind: "write"; filePath: string; content: string }
   | { kind: "postwrite"; filePath: string }
   | { kind: "shell"; command: string; cwd?: string }
@@ -42,6 +44,7 @@ export interface HookResult {
 const CURSOR_PRE_EVENTS = new Set(["preToolUse", "beforeShellExecution", "beforeMCPExecution"]);
 
 export function detectDialect(payload: any, hint?: string): Dialect {
+  if (hint === "codex") return "codex";
   if (payload?.cursor_version || /^(preToolUse|postToolUse|beforeShellExecution|beforeMCPExecution|afterFileEdit)$/.test(payload?.hook_event_name ?? "")) {
     return "cursor";
   }
@@ -81,6 +84,11 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const event: string = payload.hook_event_name ?? "";
   const tool: string = payload.tool_name ?? "";
   const input = parseMaybeJson(payload.tool_input);
+  if (dialect === "codex") {
+    if (event !== "PreToolUse") return { kind: "none" };
+    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, root) };
+    if (tool !== "Bash" && !/^mcp__.+__(execute_sql|apply_migration)$/.test(tool)) return { kind: "none" };
+  }
   // A Bash command that exits non-zero fires PostToolUseFailure instead of PostToolUse; it may still have changed files.
   const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
 
@@ -114,7 +122,7 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   }
   const t = sqlToolName(tool);
   if (t && !isPost && typeof input.query === "string") return { kind: "sql", tool: t, sql: input.query, migrationName: input.name };
-  void dialect;
+
   return { kind: "none" };
 }
 
@@ -324,8 +332,42 @@ async function existingDynamicSqlNotice(root: string, excludeFile: string, confi
   return `Separate from this change, dynamic_sql_injection findings remain in ${shown}${more}. Whether to fix them depends on the request, but mention in the PR description that they remain.`;
 }
 
-async function evaluate(action: Action, root: string, payload: any): Promise<HookOutcome | undefined> {
+async function checkPatch(files: Map<string, string | null>, root: string): Promise<HookOutcome> {
+  const groups = new Map<string, Map<string, string>>();
+  const warnings: Finding[] = [];
+  const findings: Finding[] = [];
+  for (const [file, content] of files) {
+    if (!isCheckable(file)) continue;
+    const dir = path.dirname(file);
+    if (content === null) {
+      if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(file))) {
+        const config = configFor(dir, root);
+        if (isIgnoredPath(file, config)) continue;
+        const deletion = migrationDeletion(toPosix(path.relative(root, file)));
+        const list = decide([deletion], config.failOn) === "deny" ? findings : warnings;
+        list.push(deletion);
+      }
+      continue;
+    }
+    if (!groups.has(dir)) groups.set(dir, new Map());
+    groups.get(dir)!.set(file, content);
+  }
+  for (const [dir, overrides] of groups) {
+    const config = configFor(dir, root);
+    const sb = toPosix(dir).endsWith("/supabase/migrations") ? findSupabaseRoot(dir, root) : undefined;
+    const sqlFiles = sb ? migrationFiles(sb).filter(file => !files.has(file)) : [];
+    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles: new Set(overrides.keys()) });
+    findings.push(...activeFindings(res.findings).filter(f => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem));
+  }
+  const target = [...files.keys()].map(file => toPosix(path.relative(root, file))).join(", ");
+  if (!findings.length && warnings.length) return { phase: "pre", decision: "ask", findings: warnings, target, what: "edit" };
+  return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target, what: "edit", showFile: files.size > 1 };
+}
+
+async function evaluate(action: Action, root: string, payload: any, dialect: Dialect): Promise<HookOutcome | undefined> {
   switch (action.kind) {
+    case "patch":
+      return checkPatch(action.files, root);
     case "write": {
       const abs = path.resolve(root, action.filePath);
       if (!isCheckable(abs)) return undefined;
@@ -348,7 +390,7 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
       const config = configFor(cwd, root);
       const verdict = await analyzeCommand(action.command, cwd, config);
       // Only Claude Code runs the matching post-command check, so only it needs the snapshot.
-      if (verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
+      if (dialect === "claude" && verdict.decision !== "deny" && payload.hook_event_name === "PreToolUse") {
         await saveShellSnapshot(payload, root, cwd, action.command);
       }
       return { phase: "pre", decision: verdict.decision, findings: activeFindings(verdict.findings), target: action.command.slice(0, 120), what: "command" };
@@ -422,7 +464,7 @@ async function evaluate(action: Action, root: string, payload: any): Promise<Hoo
           : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
-      return { phase: "pre", decision: decision === "ask" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };
+      return { phase: "pre", decision: decision === "ask" && dialect !== "codex" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };
     }
     default:
       return undefined;
@@ -488,9 +530,17 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
   }
 
   const action = outcome.decision === "deny" ? "blocked" : "warning";
-  const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what });
+  const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what, showFile: outcome.showFile });
   const userMessage = formatUserMessage(outcome.findings, action);
 
+  if (dialect === "codex" && outcome.decision === "ask") {
+    const additionalContext = outcome.findings.map(f => `[${f.ruleId}] ${f.message}\n${f.why}\n${f.fix}`).join("\n\n");
+    return {
+      stdout: JSON.stringify({ systemMessage: userMessage, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }),
+      exitCode: 0,
+      decision: "context",
+    };
+  }
   if (dialect === "cursor") {
     // preToolUse does not enforce "ask"; only beforeShellExecution/beforeMCPExecution do.
     const permission = outcome.decision === "ask" && event === "preToolUse" ? "allow" : outcome.decision;
@@ -538,7 +588,7 @@ function log(file: string | undefined, entry: Record<string, unknown>): void {
 export async function runHook(stdin: string, opts: { hint?: string; logFile?: string } = {}): Promise<HookResult> {
   const started = performance.now();
   let payload: any = {};
-  let dialect: Dialect = opts.hint === "cursor" ? "cursor" : "claude";
+  let dialect: Dialect = detectDialect({}, opts.hint);
   let event = "";
   try {
     payload = stdin.trim() ? JSON.parse(stdin) : {};
@@ -546,15 +596,15 @@ export async function runHook(stdin: string, opts: { hint?: string; logFile?: st
     event = payload.hook_event_name ?? "";
     const pre = CURSOR_PRE_EVENTS.has(event) || event === "PreToolUse";
     const filePath = parseMaybeJson(payload.tool_input)?.file_path;
-    const root = projectRoot(payload, typeof filePath === "string" ? filePath : undefined);
+    const root = dialect === "codex" ? path.resolve(payload.cwd || process.cwd()) : projectRoot(payload, typeof filePath === "string" ? filePath : undefined);
     const action = normalize(payload, dialect, root);
     // beforeShellExecution shares tool_use_id with preToolUse but is the only Cursor event that
     // enforces "ask", so it is deduplicated separately.
     const phase = event === "beforeShellExecution" ? "shell" : pre ? "pre" : "post";
-    if (action.kind === "none" || !claimOnce(payload, phase)) {
+    if (action.kind === "none" || (dialect !== "codex" && !claimOnce(payload, phase))) {
       return render(dialect, event, undefined);
     }
-    const outcome = await evaluate(action, root, payload);
+    const outcome = await evaluate(action, root, payload, dialect);
     const result = render(dialect, event, outcome);
     log(opts.logFile, {
       dialect,

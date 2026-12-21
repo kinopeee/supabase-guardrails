@@ -136,7 +136,8 @@ export function inspectProject(cwd: string, options: DoctorOptions = {}): Doctor
   if (major >= 18) items.push({ level: "OK", message: `Node.js ${process.versions.node} satisfies the required >=18.` });
   else items.push({ level: "FAIL", message: `Node.js ${process.versions.node} is too old. Fix: use Node.js 18 or newer.` });
 
-  const configs = [path.join(cwd, ".cursor", "hooks.json"), path.join(cwd, ".claude", "settings.json")];
+  const codex = path.join(cwd, ".codex", "hooks.json");
+  const configs = [codex, path.join(cwd, ".cursor", "hooks.json"), path.join(cwd, ".claude", "settings.json")];
   const existing = configs.filter((file) => fs.existsSync(file));
   const commands: string[] = [];
   for (const file of existing) {
@@ -145,10 +146,13 @@ export function inspectProject(cwd: string, options: DoctorOptions = {}): Doctor
       items.push({ level: "FAIL", message: `${rel(cwd, file)} is not valid JSON. Fix: correct the file, then run supabase-guardrails doctor again.` });
     }
     const ours = collectCommands(parsed.value ?? {}).filter((command) => command.includes("supabase-guardrails") || command.includes(".supabase-guardrails"));
+    if (file === codex && ours.length) {
+      items.push({ level: "WARN", message: "Codex skips hooks until you trust the project and review and trust the hook in /hooks. Doctor cannot verify trust." });
+    }
     commands.push(...ours);
   }
   if (existing.length === 0) {
-    items.push({ level: "FAIL", message: "no hook settings file was found. Fix: run supabase-guardrails init and commit .cursor/hooks.json or .claude/settings.json." });
+    items.push({ level: "FAIL", message: "no hook settings file was found. Fix: run supabase-guardrails init and commit .cursor/hooks.json, .claude/settings.json or .codex/hooks.json." });
   } else if (commands.length === 0) {
     items.push({ level: "FAIL", message: "the existing hook settings have no supabase-guardrails hook command. Fix: run supabase-guardrails init." });
   } else {

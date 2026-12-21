@@ -21,6 +21,14 @@ function commandFinding(ruleId: string, message: string, fix: string): Finding {
   return { ruleId, severity: info.severity, file: COMMAND_LABEL, line: 0, message, why: info.why, fix, fingerprint: ruleId };
 }
 
+export function migrationDeletion(target: string): Finding {
+  return commandFinding(
+    "migration_file_deleted",
+    `Deletes migration file(s): ${target}`,
+    "If the migration was already applied (locally or remotely), keep the file and write a new migration that reverses it.\nIf it was never applied anywhere, deleting it is fine.",
+  );
+}
+
 export function decide(findings: Finding[], failOn: Severity): Decision {
   const active = activeFindings(findings);
   if (active.some((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[failOn])) return "deny";
@@ -183,13 +191,7 @@ export async function analyzeCommand(command: string, hookCwd: string, config: C
 
   const deleted = cmd.match(/\b(?:rm|git\s+rm|unlink|del)\b[^;&|\n]*?\bsupabase\/migrations\/[^\s;&|]*/);
   if (deleted) {
-    findings.push(
-      commandFinding(
-        "migration_file_deleted",
-        `Deletes migration file(s): ${deleted[0].trim()}`,
-        "If the migration was already applied (locally or remotely), keep the file and write a new migration that reverses it.\nIf it was never applied anywhere, deleting it is fine.",
-      ),
-    );
+    findings.push(migrationDeletion(deleted[0].trim()));
   }
 
   // Writing a migration through the shell (cat > file <<EOF, tee, echo >>) gets the same check as a file write.

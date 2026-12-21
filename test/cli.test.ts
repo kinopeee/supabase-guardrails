@@ -503,3 +503,31 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(r.stdout).toContain(".claude/settings.json is not valid JSON");
   });
 });
+
+it("installs Codex alone once and explains trust in init and doctor", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-init-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  fs.mkdirSync(path.join(dir, ".codex"));
+  const file = path.join(dir, ".codex/hooks.json");
+  const existing = { hooks: [{ type: "command", command: "echo hello" }] };
+  fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [existing] } }));
+  for (let i = 0; i < 2; i++) expect(cli(["init", "--codex"], dir).stdout).toContain("/hooks");
+  const hooks = JSON.parse(fs.readFileSync(file, "utf8")).hooks.PreToolUse;
+  expect(hooks).toHaveLength(2);
+  expect(hooks[0]).toEqual(existing);
+  const command = hooks[1].hooks[0].command;
+  expect(command).toContain(".supabase-guardrails/hook.cjs hook codex");
+  const subdir = path.join(dir, "nested");
+  fs.mkdirSync(subdir);
+  const input = JSON.stringify({ cwd: subdir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "supabase db reset --linked" } });
+  const result = execFileSync("sh", ["-c", command], { cwd: subdir, input, encoding: "utf8" });
+  expect(JSON.parse(result).hookSpecificOutput.permissionDecision).toBe("deny");
+  for (const tool of ["Bash", "apply_patch", "mcp__db__execute_sql", "mcp__other__apply_migration"]) {
+    expect(tool).toMatch(new RegExp(hooks[1].matcher));
+  }
+  expect(fs.existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
+  execFileSync("git", ["add", "."], { cwd: dir });
+  const doctor = cli(["doctor"], dir);
+  expect(doctor.code).toBe(0);
+  expect(doctor.stdout).toContain("cannot verify trust");
+});

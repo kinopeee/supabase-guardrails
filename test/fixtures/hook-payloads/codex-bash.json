@@ -1,0 +1,14 @@
+{
+  "session_id": "session",
+  "turn_id": "turn",
+  "transcript_path": "session.jsonl",
+  "cwd": ".",
+  "hook_event_name": "PreToolUse",
+  "model": "example",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "psql --version"
+  },
+  "tool_use_id": "exec-example"
+}

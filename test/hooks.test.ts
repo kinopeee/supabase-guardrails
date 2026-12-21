@@ -844,3 +844,79 @@ describe("fail-open behavior", () => {
     expect(entry.ms).toBeLessThan(1000);
   });
 });
+
+describe("Codex CLI PreToolUse", () => {
+  function replay(name: string, command?: string) {
+    const payload = payloadFixture(`codex-${name}.json`);
+    payload.cwd = project;
+    if (command) payload.tool_input.command = command;
+    return runHook(JSON.stringify(payload), { hint: "codex" });
+  }
+
+  const file = "supabase/migrations/20260202000000_messages.sql";
+  const add = `*** Add File: ${file}\n${VULNERABLE.trim().split("\n").map(line => "+" + line).join("\n")}`;
+  const patch = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`;
+
+  it("allows harmless shell commands and edits, even with the same tool id", async () => {
+    expect((await replay("bash")).stdout).toBe("");
+    expect((await replay("add")).stdout).toBe("");
+    fs.mkdirSync(path.join(project, "src"));
+    fs.writeFileSync(path.join(project, "src/message.ts"), 'export const message = "ok";\n');
+    expect((await replay("update")).stdout).toBe("");
+    expect((await replay("bash", "supabase db reset --linked")).decision).toBe("deny");
+  });
+
+  it("denies a whole patch and returns the reason and fix", async () => {
+    const r = await replay("add", patch(`*** Add File: readme.txt\n+ok\n${add}`));
+    const out = JSON.parse(r.stdout).hookSpecificOutput;
+    expect(out.permissionDecision).toBe("deny");
+    expect(out.permissionDecisionReason).toContain(file);
+    expect(out.permissionDecisionReason).toContain("Why it matters");
+    expect(out.permissionDecisionReason).toContain("alter table public.messages enable row level security");
+  });
+
+  it("uses unchanged lines around multiple hunks without changing disk", async () => {
+    fs.writeFileSync(path.join(project, file), FIXED);
+    const r = await replay("update", patch(`*** Update File: ${file}
+@@ create table public.messages (
+-  body text
++  body varchar
+@@
+-alter table public.messages enable row level security;`));
+    expect(r.decision).toBe("deny");
+    expect(fs.readFileSync(path.join(project, file), "utf8")).toBe(FIXED);
+  });
+
+  it("replays migrations from the same patch together", async () => {
+    const next = FIXED.slice(VULNERABLE.length).trim().split("\n").map(line => "+" + line).join("\n");
+    const r = await replay("add", patch(`${add}\n*** Add File: supabase/migrations/20260301000000_policy.sql\n${next}`));
+    expect(r.decision).toBe("allow");
+  });
+
+  it("logs unmatched context and fails open", async () => {
+    const logFile = path.join(project, "hook.log");
+    const payload = payloadFixture("codex-update.json");
+    payload.cwd = project;
+    payload.tool_input.command = patch("*** Update File: supabase/config.toml\n@@\n-missing\n+line");
+    const r = await runHook(JSON.stringify(payload), { hint: "codex", logFile });
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(r.stdout).systemMessage).toContain("allowed");
+    expect(fs.readFileSync(logFile, "utf8")).toContain("context did not match");
+  });
+
+  it("warns about deletion without sending ask", async () => {
+    const out = JSON.parse((await replay("bash", "rm " + file)).stdout);
+    expect(out.systemMessage).toContain("migration_file_deleted");
+    expect(out.hookSpecificOutput.additionalContext).toContain("migration_file_deleted");
+    expect(out.hookSpecificOutput.permissionDecision).toBeUndefined();
+    const deletion = await replay("update", patch("*** Delete File: " + file));
+    expect(deletion.decision).toBe("context");
+    expect(deletion.stdout).toContain("migration_file_deleted");
+  });
+
+  it.each(["execute_sql", "apply_migration"])("checks %s on a named server without local project markers", async tool => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "codex-mcp-"));
+    const input = { cwd, hook_event_name: "PreToolUse", tool_name: "mcp__db_dev__" + tool, tool_input: { query: VULNERABLE, name: "example" } };
+    expect((await runHook(JSON.stringify(input), { hint: "codex" })).decision).toBe("deny");
+  });
+});

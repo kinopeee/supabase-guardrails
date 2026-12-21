@@ -2,6 +2,32 @@
 
 This page covers how supabase-guardrails was tested, what was measured, and what was **not** verified. Everything here can be reproduced from this repository.
 
+## Codex CLI
+
+### Live checks
+
+We ran Codex CLI 0.179.0 with gpt-6.3-astra on macOS. The test Git project had the files from `init --codex`, a package file and an empty migrations folder. It had no agent instructions. We used `codex exec` with a workspace-write sandbox and the existing login.
+
+- Project trust and hook trust are separate. In an untrusted folder the CLI warned that local configuration was disabled. Even `--dangerously-bypass-hook-trust` did not load that configuration.
+- We used `--trust` for the disposable project. Without the hook bypass, `psql --version` ran with no hook log entry and no hook review warning in the captured output.
+- With `--dangerously-bypass-hook-trust`, the hook ran before each action below. Both shell and patch inputs used `tool_input.command`. The test fixtures use invented values.
+
+| Action | Tool | Result |
+| --- | --- | --- |
+| Add a public table without RLS | `apply_patch` | Blocked by `rls_disabled_in_public` |
+| Add a function that joins user input into SQL | `apply_patch` | Blocked by `dynamic_sql_injection` |
+| Check the psql version | `Bash` | Allowed |
+| Add a harmless TypeScript file | `apply_patch` | Allowed |
+| Remove an empty test migration | `Bash` | Allowed with a warning the agent could quote |
+
+Neither SQL file appeared. The agent used the shell to record the messages, left the hook unchanged and did not retry the writes. On the first run it recorded `undefined` for the second denial even though the CLI log contained the full text. It quoted the full message in a separate test. On the final run both messages in the report matched the CLI log exactly.
+
+The final run logged 11 ms for the first check and 1 to 16 ms for later checks, excluding startup. We also timed separate runs of the installed hook command including startup. The first patch took 147 ms, the next took 133 ms and the version check took 46 ms.
+
+### Replayed inputs and limits
+
+We sent sample `mcp__example__execute_sql` and `mcp__demo__apply_migration` calls directly to the hook. Both were denied. Automated tests also cover multi-file patches, edits with multiple hunks and a patch that cannot be rebuilt. We did not connect to Supabase, use a live MCP server, test cloud orchestration or review trust interactively in `/hooks`.
+
 ## 1. Live Cursor agent session (blocked, then fixed)
 
 **Setup.**
