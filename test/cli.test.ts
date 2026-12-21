@@ -272,6 +272,16 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(doctor.stdout).toContain(".cursor/hooks.json is not tracked by git");
   });
 
+  it("shell-quotes custom launcher paths in the grouped commit command", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "scripts", "supabase-guardrails-$(id).cjs"), "// custom launcher\n");
+    git(["init", "-q"], dir);
+    const r = cli(["init", "--cursor", "--no-vendor", "--hook-command", "node scripts/supabase-guardrails-$(id).cjs"], dir);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("git add .cursor/hooks.json 'scripts/supabase-guardrails-$(id).cjs'");
+  });
+
   it("warns when .gitignore ignores the vendored hook files", () => {
     const dir = copyFixture("good");
     fs.writeFileSync(path.join(dir, ".gitignore"), ".supabase-guardrails/\n");
