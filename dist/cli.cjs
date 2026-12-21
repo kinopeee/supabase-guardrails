@@ -3641,7 +3641,7 @@ var RULES = [
     id: "dynamic_sql_injection",
     title: "Dynamic SQL executes caller input",
     severity: "high",
-    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema; medium when the source or schema exposure is uncertain, including calls through helper functions.",
+    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain.",
     category: "functions",
     why: "This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.",
     details: "PL/pgSQL can build a SQL string and run it with EXECUTE, RETURN QUERY EXECUTE, or OPEN ... FOR EXECUTE. Values must be passed separately with USING. Table and column names must be quoted with format %I, or better, chosen from fixed allowed strings. Concatenating text arguments, or using format %s for them, lets the caller change the SQL itself."
@@ -4052,6 +4052,9 @@ var SAFE_NO_ARG_FUNCS = /* @__PURE__ */ new Set([
   "gen_random_uuid",
   "uuid_generate_v4"
 ]);
+var activeSqlFunctions = /* @__PURE__ */ new Map();
+var activeSqlCallerSchema = "public";
+var evaluatingSqlFunctions = /* @__PURE__ */ new Set();
 function cloneValue(v) {
   return { risk: v.risk, sources: new Set(v.sources) };
 }
@@ -4167,6 +4170,50 @@ function evalFormat(args, env, evalNode2) {
   }
   return out;
 }
+function sqlFunctionLookup(parts, argCount) {
+  if (parts.length === 0) return void 0;
+  const name = parts[parts.length - 1];
+  const choose = (defs) => {
+    if (!defs || defs.length === 0) return void 0;
+    return defs.find((d) => d.params.length === argCount) ?? (defs.length === 1 ? defs[0] : void 0);
+  };
+  if (parts.length >= 2) return choose(activeSqlFunctions.get(`${parts[parts.length - 2]}.${name}`));
+  const callerDef = choose(activeSqlFunctions.get(`${activeSqlCallerSchema}.${name}`));
+  if (callerDef) return callerDef;
+  const publicDef = choose(activeSqlFunctions.get(`public.${name}`));
+  if (publicDef) return publicDef;
+  const matches = [];
+  for (const [k, defs] of activeSqlFunctions) {
+    if (!k.endsWith(`.${name}`)) continue;
+    const found = choose(defs);
+    if (found) matches.push(found);
+  }
+  return matches.length === 1 ? matches[0] : void 0;
+}
+function evalSqlFunction(def, args, env) {
+  const argValues = args.map((a) => evalNode(a, env));
+  const fallback = capUnknown(combine(...argValues));
+  const id = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
+  if (evaluatingSqlFunctions.has(id)) return fallback;
+  const ast = parseExpression(def.body, true);
+  const target = ast?.targetList?.[0]?.ResTarget?.val;
+  if (!target) return fallback;
+  const fnEnv = /* @__PURE__ */ new Map();
+  def.params.forEach((p, index) => {
+    const value = index < argValues.length ? argValues[index] : UNKNOWN;
+    const stored = { ...cloneValue(value), typeName: p.typeName };
+    for (const name of [p.name, `$${p.position}`]) fnEnv.set(name, { ...cloneValue(stored), typeName: p.typeName });
+  });
+  evaluatingSqlFunctions.add(id);
+  const previousSchema = activeSqlCallerSchema;
+  activeSqlCallerSchema = def.q.schema || "public";
+  try {
+    return evalNode(target, fnEnv);
+  } finally {
+    activeSqlCallerSchema = previousSchema;
+    evaluatingSqlFunctions.delete(id);
+  }
+}
 function evalNode(node, env) {
   if (!node || typeof node !== "object") return SAFE;
   const [kind, n] = variant(node);
@@ -4230,6 +4277,8 @@ function evalNode(node, env) {
       if (COPY_FUNCS.has(base)) return combine(...args.map((a) => evalNode(a, env)));
       if (args.length === 0 && (SAFE_NO_ARG_FUNCS.has(full) || SAFE_NO_ARG_FUNCS.has(base))) return SAFE;
       if (args.length > 0) {
+        const sqlFunction = sqlFunctionLookup(parts, args.length);
+        if (sqlFunction) return evalSqlFunction(sqlFunction, args, env);
         return capUnknown(combine(...args.map((a) => evalNode(a, env))));
       }
       return UNKNOWN;
@@ -4410,21 +4459,178 @@ function lineInFile(def, plLine) {
   if (at >= 0) bodyLine = (text.slice(0, at).match(/\n/g) ?? []).length + 1;
   return def.candidate.statement.startLine + bodyLine - 1 + Math.max(1, plLine ?? 1) - 1;
 }
-function fixText(params) {
-  const p = params[0] ?? "p_input";
+function insideSingleQuotedSql(text, position) {
+  let single = false;
+  for (let i = 0; i < position; i++) {
+    if (text[i] !== "'") continue;
+    if (single && text[i + 1] === "'") {
+      i++;
+      continue;
+    }
+    single = !single;
+  }
+  return single;
+}
+function classifySqlContext(text, position) {
+  const before = text.slice(0, position).toLowerCase();
+  if (insideSingleQuotedSql(text, position)) {
+    const quote = before.lastIndexOf("'");
+    const beforeQuote = before.slice(Math.max(0, quote - 100), quote);
+    return /\bi?like\s*$/.test(beforeQuote) ? "like" : "value";
+  }
+  const matches = [...before.matchAll(/\b(select|from|where|order\s+by|group\s+by|join|limit|offset)\b/g)];
+  const last = (matches[matches.length - 1]?.[1] ?? "").replace(/\s+/g, " ");
+  if (last === "order by") return "order";
+  const tail = before.slice(matches.length ? (matches[matches.length - 1]?.index ?? 0) + matches[matches.length - 1][0].length : 0);
+  const simpleNames = /^[\s\w."*,]+$/.test(tail);
+  if ((last === "from" || last === "join" || last === "select") && simpleNames) return "identifier";
+  return "unknown";
+}
+function formatConversions(fmt) {
+  const out = [];
+  let next = 1;
+  let i = 0;
+  while (i < fmt.length) {
+    if (fmt[i] !== "%") {
+      i++;
+      continue;
+    }
+    if (fmt[i + 1] === "%") {
+      i += 2;
+      continue;
+    }
+    const m = fmt.slice(i).match(/^%(\d+\$)?(-)?(?:(\*)(\d+\$)?|([1-9]\d*))?([sIL])/);
+    if (!m) {
+      i++;
+      continue;
+    }
+    const consume = (position) => {
+      const index = position ?? next;
+      next = index + 1;
+      return index;
+    };
+    if (m[3]) consume(m[4] ? Number.parseInt(m[4], 10) : void 0);
+    const argNumber = consume(m[1] ? Number.parseInt(m[1], 10) : void 0);
+    out.push({ argIndex: argNumber, position: i, specifier: m[6] });
+    i += m[0].length;
+  }
+  return out;
+}
+function addUseKind(ctx, value, kind) {
+  for (const source of value.sources) {
+    const param = paramFor(ctx.def, source.toLowerCase());
+    if (!param) continue;
+    const kinds = ctx.def.paramUseKinds.get(param.position) ?? /* @__PURE__ */ new Set();
+    kinds.add(kind);
+    ctx.def.paramUseKinds.set(param.position, kinds);
+  }
+}
+function concatParts(node) {
+  const [kind, n] = variant(node);
+  if (kind !== "A_Expr") return [node];
+  const op = nameList(n.name).join(".").toLowerCase();
+  if (op !== "||" && !op.endsWith(".||")) return [node];
+  return [...concatParts(n.lexpr), ...concatParts(n.rexpr)];
+}
+function recordExpressionUseKinds(ast, env, ctx) {
+  if (!ast) return;
+  walk(ast, (k, v) => {
+    if (k === "FuncCall") {
+      const base = nameList(v.funcname).map((x) => x.toLowerCase()).pop() ?? "";
+      if (base === "format") {
+        const args = v.args ?? [];
+        const fmt = constSqlString(args[0]);
+        if (fmt !== void 0) {
+          for (const conversion of formatConversions(fmt)) {
+            if (conversion.specifier !== "s") continue;
+            const arg = args[conversion.argIndex];
+            if (!arg) continue;
+            addUseKind(ctx, evalNode(arg, env), classifySqlContext(fmt, conversion.position));
+          }
+        }
+      }
+      return void 0;
+    }
+    if (k === "A_Expr") {
+      const op = nameList(v.name).join(".").toLowerCase();
+      if (op === "||" || op.endsWith(".||")) {
+        const parts = concatParts({ A_Expr: v });
+        const probe = parts.map((part) => constSqlString(part) ?? "x").join("");
+        if (/\b(select|from|where|order\s+by|and|or)\b/i.test(probe)) {
+          let sql = "";
+          const holes = [];
+          for (const part of parts) {
+            const fixed = constSqlString(part);
+            if (fixed !== void 0) sql += fixed;
+            else {
+              holes.push({ node: part, position: sql.length });
+              sql += "";
+            }
+          }
+          for (const hole of holes) {
+            const [holeKind, holeNode] = variant(hole.node);
+            const holeFunc = holeKind === "FuncCall" ? nameList(holeNode.funcname).map((x) => x.toLowerCase()).pop() ?? "" : "";
+            if (holeFunc === "format") continue;
+            addUseKind(ctx, evalNode(hole.node, env), classifySqlContext(sql, hole.position));
+          }
+        }
+      }
+    }
+    return void 0;
+  });
+}
+function paramUseKind(def, param) {
+  const kinds = [...def.paramUseKinds.get(param.position) ?? []].filter((kind) => kind !== "unknown");
+  return kinds.length === 1 ? kinds[0] : "unknown";
+}
+function usingExample(param, like) {
+  if (like) {
+    return [
+      `-- Bind the LIKE value separately with USING. Example for ${param}:`,
+      `execute $sql$select row_to_json(t) from (select * from your_table where your_column ilike '%' || $1 || '%') t$sql$`,
+      `  using ${param};`
+    ].join("\n");
+  }
   return [
-    `-- Bind values separately with USING. Example for ${p}:`,
+    `-- Bind values separately with USING. Example for ${param}:`,
     `execute 'select row_to_json(t) from (select * from your_table where your_column = $1) t'`,
-    `  using ${p};`,
-    `-- Quote table or column names with %I, never %s:`,
-    `execute format('select row_to_json(t) from (select * from %I) t', ${p});`,
-    `-- For sort order or fixed SQL fragments, choose only fixed strings:`,
-    `v_order := case ${p}`,
+    `  using ${param};`
+  ].join("\n");
+}
+function identifierExample(param) {
+  return [
+    `-- Quote table or column names with %I, never %s. Example for ${param}:`,
+    `execute format('select row_to_json(t) from (select * from %I) t', ${param});`
+  ].join("\n");
+}
+function orderExample(param) {
+  return [
+    `-- For sort order or fixed SQL fragments, choose only fixed strings. Example for ${param}:`,
+    `v_order := case ${param}`,
     `  when 'name asc' then 'name asc'`,
     `  when 'name desc' then 'name desc'`,
     `  else 'id asc'`,
     `end;`
   ].join("\n");
+}
+function fixText(params, def, helperName) {
+  const blocks = [];
+  if (helperName) {
+    blocks.push(`-- Do not pass SQL text to ${helperName}.
+-- Run the query inside this function and bind values with USING.`);
+  }
+  if (params.length === 0) {
+    blocks.push([usingExample("p_input", false), identifierExample("p_input"), orderExample("p_input")].join("\n\n"));
+  }
+  for (const param of params) {
+    const kind = paramUseKind(def, param);
+    if (kind === "like") blocks.push(usingExample(param.name, true));
+    else if (kind === "value") blocks.push(usingExample(param.name, false));
+    else if (kind === "order") blocks.push(orderExample(param.name));
+    else if (kind === "identifier") blocks.push(identifierExample(param.name));
+    else blocks.push([usingExample(param.name, false), identifierExample(param.name), orderExample(param.name)].join("\n\n"));
+  }
+  return blocks.join("\n\n");
 }
 function blockStarts(def) {
   const blocks = [];
@@ -4447,10 +4653,7 @@ function datumOwnerBlocks(def) {
   });
   return owners;
 }
-function hasShadowedVariableRef(expr, ctx) {
-  const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
-  const parseMode = expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode;
-  const ast = parseExpression(parseMode === 3 ? stripAssignment(text) : text, parseMode === 0);
+function hasShadowedVariableAst(ast, ctx) {
   const owners = datumOwnerBlocks(ctx.def);
   let shadowed = false;
   walk(ast, (k, v) => {
@@ -4463,6 +4666,12 @@ function hasShadowedVariableRef(expr, ctx) {
   });
   return shadowed;
 }
+function hasShadowedVariableRef(expr, ctx) {
+  const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
+  const parseMode = expr?.PLpgSQL_expr?.parseMode ?? expr?.parseMode;
+  const ast = parseExpression(parseMode === 3 ? stripAssignment(text) : text, parseMode === 0);
+  return hasShadowedVariableAst(ast, ctx);
+}
 function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
   if (ctx.helperRegistry) return;
   const value = evalPlExpr(queryExpr, env);
@@ -4473,7 +4682,11 @@ function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
   const clearText = value.risk === "unsafe" && !shadowed && params.some((p) => p.textLike);
   const exposed = ctx.def.exposed;
   const severity = clearText && exposed ? "high" : "medium";
-  for (const p of params) ctx.def.dangerousParams.add(p.position - 1);
+  for (const p of params) {
+    const index = p.position - 1;
+    ctx.def.dangerousParams.add(index);
+    if (severity === "high" || !ctx.def.dangerousParamSeverity.has(index)) ctx.def.dangerousParamSeverity.set(index, severity);
+  }
   const where = ctx.def.kind === "do" ? "This DO block" : `Function ${display(ctx.def.q)}`;
   const who = params.length > 0 ? `parameter${params.length === 1 ? "" : "s"} ${params.map((p) => p.name).join(", ")}` : "a value the checker cannot trace";
   const message = `${where} builds SQL text with ${who} and runs it with ${execKind} without quoting or binding that input.`;
@@ -4487,7 +4700,7 @@ function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
     anchor,
     ignoreRange: ctx.def.candidate.loc.ignoreRange,
     message,
-    fix: fixText(params.map((p) => p.name))
+    fix: fixText(params, ctx.def)
   });
 }
 function helperMatches(fc, ctx) {
@@ -4522,17 +4735,27 @@ function scanHelpersInAst(ast, env, ctx, lineno) {
     for (const match of helperMatches(v, ctx)) {
       let combined = SAFE;
       const usedIndexes = [];
+      const highSources = /* @__PURE__ */ new Set();
+      let shadowedHighArgument = false;
       for (const index of match.paramIndexes) {
         const argNode = (v.args ?? [])[index];
         if (!argNode) continue;
         const value = evalNode(argNode, env);
         if (value.risk === "safe") continue;
+        for (const kind of match.def.paramUseKinds.get(index + 1) ?? []) addUseKind(ctx, value, kind);
         combined = combine(combined, value);
         usedIndexes.push(index);
+        if (value.risk === "unsafe" && match.def.dangerousParamSeverity.get(index) === "high") {
+          for (const source of value.sources) highSources.add(source);
+          if (hasShadowedVariableAst(argNode, ctx)) shadowedHighArgument = true;
+        }
       }
       if (usedIndexes.length === 0) continue;
       const sourceNames = [...combined.sources];
       const params = ctx.def.params.filter((p) => sourceNames.includes(p.name) || sourceNames.includes(`$${p.position}`));
+      const highParams = ctx.def.params.filter((p) => highSources.has(p.name) || highSources.has(`$${p.position}`));
+      const shadowed = shadowedHighArgument || highParams.some((p) => ctx.def.datums.filter((d) => d.refname === p.name || d.refname === `$${p.position}`).length > 1);
+      const severity = ctx.def.exposed && !shadowed && highParams.some((p) => p.textLike) ? "high" : "medium";
       const helperName = display(match.def.q);
       const callerName = ctx.def.kind === "do" ? "anonymous DO block" : display(ctx.def.q);
       const dedupe = `${callerName}|${helperName}|${lineno}`;
@@ -4541,13 +4764,13 @@ function scanHelpersInAst(ast, env, ctx, lineno) {
       const line = lineInFile(ctx.def, lineno);
       ctx.findings.push({
         ruleId: "dynamic_sql_injection",
-        severity: "medium",
+        severity,
         file: ctx.def.candidate.loc.file,
         line,
         anchor: `${ctx.def.candidate.loc.anchor}|helper|${helperName}|${usedIndexes.join(",")}`.toLowerCase().replace(/\s+/g, " "),
         ignoreRange: ctx.def.candidate.loc.ignoreRange,
-        message: `${ctx.def.kind === "do" ? "This DO block" : `Function ${callerName}`} passes SQL text built from ${params.length ? `parameter${params.length === 1 ? "" : "s"} ${params.map((p) => p.name).join(", ")}` : "a value the checker cannot trace"} to ${helperName}, which executes it.`,
-        fix: fixText(params.map((p) => p.name))
+        message: `${ctx.def.kind === "do" ? "This DO block" : `Function ${callerName}`} builds SQL text from ${params.length ? `parameter${params.length === 1 ? "" : "s"} ${params.map((p) => p.name).join(", ")}` : "a value the checker cannot trace"} and passes that string to ${helperName}, where it is executed.`,
+        fix: fixText(params, ctx.def, helperName)
       });
     }
     return void 0;
@@ -4560,6 +4783,7 @@ function scanPlExpr(expr, env, ctx, lineno) {
   const whole = parseMode === 0;
   const normalized = parseMode === 3 ? stripAssignment(text) : text;
   const ast = parseExpression(normalized, whole);
+  recordExpressionUseKinds(ast, env, ctx);
   scanHelpersInAst(ast, env, ctx, lineno);
 }
 function processList(stmts, env, ctx) {
@@ -4822,19 +5046,35 @@ function buildEnv(def) {
 }
 function analyzeOne(def, helperRegistry) {
   const findings = [];
-  const env = buildEnv(def);
   const action = def.pl?.action?.PLpgSQL_stmt_block;
   const ctx = { def, findings, helperRegistry, helperReports: /* @__PURE__ */ new Set(), blockStack: action ? [action] : [] };
-  for (const d of def.datums) {
-    if (d.defaultVal) scanPlExpr(d.defaultVal, env, ctx, d.lineno ?? 1);
+  const previousSchema = activeSqlCallerSchema;
+  activeSqlCallerSchema = def.q.schema || "public";
+  try {
+    const env = buildEnv(def);
+    for (const d of def.datums) {
+      if (d.defaultVal) scanPlExpr(d.defaultVal, env, ctx, d.lineno ?? 1);
+    }
+    if (action) processList(action.body ?? [], env, ctx);
+    return findings;
+  } finally {
+    activeSqlCallerSchema = previousSchema;
   }
-  if (action) processList(action.body ?? [], env, ctx);
-  return findings;
 }
 function languageOf(node, kind) {
   const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
   const lang = options.find((o) => o.name === "language");
   return (strVal(lang?.arg) ?? (kind === "do" ? "plpgsql" : "sql")).toLowerCase();
+}
+function makeSqlFunctionDef(candidate) {
+  if (candidate.kind !== "function" || languageOf(candidate.node, candidate.kind) !== "sql") return void 0;
+  const body = functionBody(candidate.node, candidate.kind).trim();
+  if (!/^select\b/i.test(body)) return void 0;
+  return {
+    q: listToName(nameList(candidate.node.funcname)),
+    params: inputParams(candidate.node),
+    body
+  };
 }
 function makeDef(candidate, options) {
   const lang = languageOf(candidate.node, candidate.kind);
@@ -4856,10 +5096,12 @@ function makeDef(candidate, options) {
     datums: datumList(pl),
     params: candidate.kind === "function" ? inputParams(candidate.node) : [],
     exposed: options.supabase && options.exposedSchemas.includes(q.schema),
-    dangerousParams: /* @__PURE__ */ new Set()
+    dangerousParams: /* @__PURE__ */ new Set(),
+    dangerousParamSeverity: /* @__PURE__ */ new Map(),
+    paramUseKinds: /* @__PURE__ */ new Map()
   };
 }
-function analyzeDynamicSql(candidates, options) {
+function analyzeDynamicSqlWithRegistry(candidates, options) {
   const parsedDefs = candidates.map((c) => makeDef(c, options)).filter((d) => d !== void 0);
   const latestFunctions = /* @__PURE__ */ new Map();
   const doBlocks = [];
@@ -4890,6 +5132,27 @@ function analyzeDynamicSql(candidates, options) {
     seen.add(k);
     return true;
   });
+}
+function analyzeDynamicSql(candidates, options) {
+  const latestSqlFunctions = /* @__PURE__ */ new Map();
+  for (const candidate of candidates) {
+    const def = makeSqlFunctionDef(candidate);
+    if (!def) continue;
+    const signature = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
+    latestSqlFunctions.set(signature, def);
+  }
+  const sqlFunctions = /* @__PURE__ */ new Map();
+  for (const def of latestSqlFunctions.values()) {
+    const k = key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() });
+    sqlFunctions.set(k, [...sqlFunctions.get(k) ?? [], def]);
+  }
+  const previous = activeSqlFunctions;
+  activeSqlFunctions = sqlFunctions;
+  try {
+    return analyzeDynamicSqlWithRegistry(candidates, options);
+  } finally {
+    activeSqlFunctions = previous;
+  }
 }
 
 // src/sql/parser.ts
@@ -5961,8 +6224,9 @@ function checkLauncherTarget(cwd, command) {
   }
   return out;
 }
-function inspectProject(cwd) {
+function inspectProject(cwd, options = {}) {
   const items = [];
+  const untracked = [];
   const major = Number(process.versions.node.split(".")[0]);
   if (major >= 18) items.push({ level: "OK", message: `Node.js ${process.versions.node} satisfies the required >=18.` });
   else items.push({ level: "FAIL", message: `Node.js ${process.versions.node} is too old. Fix: use Node.js 18 or newer.` });
@@ -6008,6 +6272,7 @@ function inspectProject(cwd) {
     }
     for (const file of [...new Set(mustTrack)]) {
       if (tracked(cwd, file)) items.push({ level: "OK", message: `${file} is tracked by git.` });
+      else if (options.untrackedAsNext) untracked.push(file);
       else items.push({ level: "FAIL", message: `${file} is not tracked by git. Fix: git add ${file} and commit it.` });
     }
   }
@@ -6018,11 +6283,19 @@ function inspectProject(cwd) {
   const problems = unique.filter((item) => item.level === "FAIL").length;
   const lines = unique.map((item) => `${item.level} ${item.message}`);
   lines.push(problems === 0 ? "doctor: no problems found." : `doctor: ${problems} problem${problems === 1 ? "" : "s"} found.`);
-  return { lines, problems };
+  return { lines, problems, untracked: [...new Set(untracked)] };
 }
-function runDoctor(cwd) {
-  const result = inspectProject(cwd);
-  for (const line of result.lines) console.log(line);
+function commitPaths(files) {
+  return [...new Set(files.map((file) => file.startsWith(".supabase-guardrails/") ? ".supabase-guardrails" : file))].sort();
+}
+function runDoctor(cwd, options = {}) {
+  const result = inspectProject(cwd, options);
+  const summary = result.lines[result.lines.length - 1];
+  for (const line of result.lines.slice(0, -1)) console.log(line);
+  if (result.untracked.length > 0) {
+    console.log(`Next: commit these files so hooks work in a fresh clone: git add ${commitPaths(result.untracked).join(" ")} && git commit -m "Add database guardrails"`);
+  }
+  if (summary) console.log(summary);
   return result.problems === 0 ? 0 : 1;
 }
 
@@ -6775,7 +7048,7 @@ var fs8 = __toESM(require("node:fs"));
 var path9 = __toESM(require("node:path"));
 
 // src/version.ts
-var VERSION = true ? "0.2.0" : "0.0.0-dev";
+var VERSION = true ? "0.2.1" : "0.0.0-dev";
 
 // src/init.ts
 var START = "<!-- supabase-guardrails:start -->";
@@ -7063,7 +7336,7 @@ Hooks run: ${launcher} hook ...`);
   }
   console.log("Next: npx supabase-guardrails check    (existing project with many findings? run `baseline` first)");
   console.log("\nChecking the setup:");
-  runDoctor(cwd);
+  runDoctor(cwd, { untrackedAsNext: true });
   return 0;
 }
 

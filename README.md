@@ -29,7 +29,7 @@ git add -A && git commit -m "Add database guardrails"   # 3. commit .supabase-gu
 - `.github/workflows/supabase-guardrails.yml`
 - `.supabase-guardrails/` with the checker the hooks run
 
-The vendored checker is about 1.9 MB. Commit it. Then hooks work in a fresh clone without `npm install`, including cloud agents. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone.
+The vendored checker is about 1.9 MB. Commit it. Then hooks work in a fresh clone without `npm install`, including cloud agents. Do not ignore `.supabase-guardrails/` in `.gitignore`. `init` runs `doctor` once and prints anything still missing. Right after `init`, files that still need a first commit are grouped into one `Next:` step. You can run `npx supabase-guardrails doctor` again later, or `node .supabase-guardrails/cli.cjs doctor` in a clone; there they are failures because the hook files should already be tracked.
 
 Pick a subset with `--cursor`, `--claude`, `--rules` or `--ci`. Running it again merges instead of overwriting. If you prefer a plugin, see [Install](#install).
 

@@ -115,7 +115,7 @@ export const RULES: RuleInfo[] = [
     id: "dynamic_sql_injection",
     title: "Dynamic SQL executes caller input",
     severity: "high",
-    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema; medium when the source or schema exposure is uncertain, including calls through helper functions.",
+    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain.",
     category: "functions",
     why: "This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.",
     details:

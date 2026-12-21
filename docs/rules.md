@@ -310,7 +310,7 @@ $$;
 
 **Dynamic SQL executes caller input.** Severity: high.
 
-Severity detail: high when a text argument clearly reaches EXECUTE in an API-exposed schema; medium when the source or schema exposure is uncertain, including calls through helper functions.
+Severity detail: high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain.
 
 Why: This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.
 

@@ -258,12 +258,27 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(untracked.stdout).toContain(".cursor/hooks.json is not tracked by git");
   });
 
+  it("groups untracked files as a next step only during init", () => {
+    const dir = copyFixture("good");
+    git(["init", "-q"], dir);
+    const init = cli(["init"], dir);
+    expect(init.code).toBe(0);
+    expect(init.stdout).not.toContain("is not tracked by git");
+    expect(init.stdout.match(/Next: commit these files so hooks work in a fresh clone:/g)).toHaveLength(1);
+    expect(init.stdout).toContain('git add .claude/settings.json .cursor/hooks.json .supabase-guardrails && git commit -m "Add database guardrails"');
+
+    const doctor = cli(["doctor"], dir);
+    expect(doctor.code).toBe(1);
+    expect(doctor.stdout).toContain(".cursor/hooks.json is not tracked by git");
+  });
+
   it("warns when .gitignore ignores the vendored hook files", () => {
     const dir = copyFixture("good");
     fs.writeFileSync(path.join(dir, ".gitignore"), ".supabase-guardrails/\n");
     const r = cli(["init"], dir);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("Warning: .gitignore ignores .supabase-guardrails/");
+    expect(r.stdout).toContain("FAIL .gitignore ignores .supabase-guardrails/");
   });
 
   it("upgrades a legacy node_modules hook command and keeps its arguments", () => {
