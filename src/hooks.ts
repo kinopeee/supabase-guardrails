@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { codexRoot, patchFiles, shellPatches } from "./codex";
+import { codexRoot, inProject, patchFiles, shellPatches, type Patch } from "./codex";
 import { activeFindings, runCheck } from "./check";
 import { isIgnoredPath, loadConfig, type Config } from "./config";
 import { discoverFiles, findSupabaseRoot, migrationFiles, nestedSupabaseRoots, toPosix } from "./project";
@@ -14,7 +14,7 @@ import { SEVERITY_RANK, type Finding } from "./types";
 export type Dialect = "cursor" | "claude" | "codex";
 
 type Action =
-  | { kind: "patch"; files: Map<string, string | null> }
+  | { kind: "patch"; patch: Patch }
   | { kind: "write"; filePath: string; content: string }
   | { kind: "postwrite"; filePath: string }
   | { kind: "shell"; command: string; cwd?: string }
@@ -30,7 +30,7 @@ interface HookOutcome {
   what: "write" | "edit" | "command" | "SQL";
   /** Findings span several files, so the message names the file of each one. */
   showFile?: boolean;
-  /** Non-blocking extra context, used for pre-existing dynamic SQL findings when enabled. */
+  /** Extra context, including advice that accompanies a blocked patch. */
   notice?: string;
 }
 
@@ -86,7 +86,7 @@ function normalize(payload: any, dialect: Dialect, root: string): Action {
   const input = parseMaybeJson(payload.tool_input);
   if (dialect === "codex") {
     if (event !== "PreToolUse") return { kind: "none" };
-    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, path.resolve(payload.cwd || process.cwd())) };
+    if (tool === "apply_patch") return { kind: "patch", patch: patchFiles(input.command, path.resolve(payload.cwd || process.cwd()), root) };
     if (tool !== "Bash" && !/^mcp__.+__(execute_sql|apply_migration)$/.test(tool)) return { kind: "none" };
   }
   // A Bash command that exits non-zero fires PostToolUseFailure instead of PostToolUse; it may still have changed files.
@@ -332,14 +332,16 @@ async function existingDynamicSqlNotice(root: string, excludeFile: string, confi
   return `Separate from this change, dynamic_sql_injection findings remain in ${shown}${more}. Whether to fix them depends on the request, but mention in the PR description that they remain.`;
 }
 
-async function checkPatch(files: Map<string, string | null>, root: string): Promise<HookOutcome> {
+async function checkPatch({ files, renamed }: Patch, root: string): Promise<HookOutcome> {
   const groups = new Map<string, Map<string, string>>();
   const warnings: Finding[] = [];
   const findings: Finding[] = [];
   for (const [file, content] of files) {
     if (!isCheckable(file)) continue;
     const dir = path.dirname(file);
+    if (!groups.has(dir)) groups.set(dir, new Map());
     if (content === null) {
+      if (renamed.has(file)) continue;
       if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(file))) {
         const config = configFor(dir, root);
         if (isIgnoredPath(file, config)) continue;
@@ -349,46 +351,48 @@ async function checkPatch(files: Map<string, string | null>, root: string): Prom
       }
       continue;
     }
-    if (!groups.has(dir)) groups.set(dir, new Map());
     groups.get(dir)!.set(file, content);
   }
   for (const [dir, overrides] of groups) {
     const config = configFor(dir, root);
     const sb = toPosix(dir).endsWith("/supabase/migrations") ? findSupabaseRoot(dir, root) : undefined;
-    const existing = sb ? migrationFiles(sb) : [];
+    // Removing protection can put a new finding on an earlier, untouched CREATE TABLE.
+    const existing = sb ? migrationFiles(sb).filter(file => inProject(root, file)) : [];
     const sqlFiles = existing.filter(file => !files.has(file));
-    const onlyFiles = new Set(overrides.keys());
-    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles });
-    const medium: Finding[] = [];
-    for (const f of activeFindings(res.findings)) {
-      if (SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem) findings.push(f);
-      else if (f.severity === "medium") medium.push(f);
-    }
-    if (!medium.length || findings.length) continue;
+    const res = await runCheck({ cwd: root, config, localBaseline: true, overrides, sqlFiles, otherFiles: [] });
+    const active = activeFindings(res.findings);
+    if (!active.length) continue;
 
-    // Compare only when a warning could already exist. Fingerprints ignore line numbers.
-    const previous = [...onlyFiles].filter(file => fs.existsSync(file));
-    if (!previous.length) {
-      warnings.push(...medium);
-      continue;
+    const previous = [...overrides.keys()].filter(file => fs.existsSync(file));
+    const known = new Map<string, number>();
+    if (existing.length || previous.length) {
+      const before = await runCheck({
+        cwd: root, config, localBaseline: true,
+        sqlFiles: [...existing, ...previous.filter(file => file.endsWith(".sql"))],
+        otherFiles: previous.filter(file => !file.endsWith(".sql")),
+      });
+      for (const f of activeFindings(before.findings)) known.set(f.fingerprint, SEVERITY_RANK[f.severity]);
     }
-    const before = await runCheck({
-      cwd: root, config, onlyFiles,
-      sqlFiles: [...existing, ...previous.filter(file => file.endsWith(".sql"))],
-      otherFiles: previous.filter(file => !file.endsWith(".sql")),
-    });
-    const known = new Set(activeFindings(before.findings).filter(f => f.severity === "medium").map(f => f.fingerprint));
-    warnings.push(...medium.filter(f => !known.has(f.fingerprint)));
+    for (const f of active) {
+      const blocking = SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem;
+      const touched = overrides.has(path.resolve(root, f.file));
+      const unchanged = (known.get(f.fingerprint) ?? -1) >= SEVERITY_RANK[f.severity];
+      if (unchanged && !(blocking && touched)) continue;
+      if (blocking) findings.push(f);
+      else if (f.severity === "medium") warnings.push(f);
+    }
   }
   const target = [...files.keys()].map(file => toPosix(path.relative(root, file))).join(", ");
   if (!findings.length && warnings.length) return { phase: "pre", decision: "ask", findings: warnings, target, what: "edit" };
-  return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target, what: "edit", showFile: files.size > 1 };
+  const showFile = files.size > 1 || findings.some(f => !files.has(path.resolve(root, f.file)));
+  const notice = warnings.length ? codexAdvice(warnings) : undefined;
+  return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target, what: "edit", showFile, notice };
 }
 
 async function evaluate(action: Action, root: string, payload: any, dialect: Dialect): Promise<HookOutcome | undefined> {
   switch (action.kind) {
     case "patch":
-      return checkPatch(action.files, root);
+      return checkPatch(action.patch, root);
     case "write": {
       const abs = path.resolve(root, action.filePath);
       if (!isCheckable(abs)) return undefined;
@@ -414,7 +418,8 @@ async function evaluate(action: Action, root: string, payload: any, dialect: Dia
       if (dialect === "codex" && verdict.decision !== "deny") {
         for (const { body, prefix } of shellPatches(action.command)) {
           try {
-            const patch = await checkPatch(patchFiles(body, effectiveCwd(prefix, cwd)), root);
+            const patchCwd = effectiveCwd(prefix.replaceAll("\n", ";"), cwd);
+            const patch = await checkPatch(patchFiles(body, patchCwd, root), root);
             if (patch.decision === "deny") return patch;
             if (patch.decision === "ask") {
               verdict.decision = "ask";
@@ -495,20 +500,27 @@ async function evaluate(action: Action, root: string, payload: any, dialect: Dia
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
-      const config = loadConfig(root);
+      const cwd = dialect === "codex" ? path.resolve(payload.cwd || root) : root;
+      const config = dialect === "codex" ? configFor(cwd, root) : loadConfig(root);
       // Cloud preToolUse payloads do not name the MCP server, but this hook only matches the
       // Supabase-shaped execute_sql/apply_migration tools. Their SQL is headed for a hosted
       // Supabase project even when the checked-out repository has no local supabase/ directory.
       const mcpConfig = { ...config, supabase: config.supabase ?? true };
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
-      const sbRoot = findSupabaseRoot(root, root);
+      const sbRoot = findSupabaseRoot(cwd, root);
       const findings =
         action.tool === "apply_migration" && sbRoot
           ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot })
           : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
-      return { phase: "pre", decision: decision === "ask" && dialect !== "codex" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };
+      return {
+        phase: "pre",
+        decision: decision === "ask" && dialect !== "codex" ? "allow" : decision,
+        findings: dialect === "codex" && decision === "deny" ? active : active.filter(f => f.severity !== "low"),
+        target: label,
+        what: "SQL",
+      };
     }
     default:
       return undefined;
@@ -550,6 +562,13 @@ function claimOnce(payload: any, phase: string): boolean {
   }
 }
 
+function codexAdvice(findings: Finding[]): string {
+  return findings.map(f => {
+    const where = f.line > 0 ? ` ${f.file}:${f.line}` : "";
+    return `[${f.ruleId}]${where} ${f.message}\n${f.why}\n${f.fix}`;
+  }).join("\n\n");
+}
+
 function render(dialect: Dialect, event: string, outcome: HookOutcome | undefined): HookResult {
   const isPreEvent = CURSOR_PRE_EVENTS.has(event) || event === "PreToolUse";
   if (!outcome || outcome.decision === "allow" || outcome.findings.length === 0) {
@@ -574,14 +593,12 @@ function render(dialect: Dialect, event: string, outcome: HookOutcome | undefine
   }
 
   const action = outcome.decision === "deny" ? "blocked" : "warning";
-  const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what, showFile: outcome.showFile });
+  let agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what, showFile: outcome.showFile });
+  if (outcome.notice) agentMessage += `\n\n${outcome.notice}`;
   const userMessage = formatUserMessage(outcome.findings, action);
 
   if (dialect === "codex" && outcome.decision === "ask") {
-    const additionalContext = outcome.findings.map(f => {
-      const where = f.line > 0 ? ` ${f.file}:${f.line}` : "";
-      return `[${f.ruleId}]${where} ${f.message}\n${f.why}\n${f.fix}`;
-    }).join("\n\n");
+    const additionalContext = codexAdvice(outcome.findings);
     return {
       stdout: JSON.stringify({ systemMessage: userMessage, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }),
       exitCode: 0,

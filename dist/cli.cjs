@@ -508,15 +508,15 @@ var require_libpg_query = __commonJS({
           }
           return parts;
         }, normalize: (path12) => {
-          var isAbsolute4 = PATH.isAbs(path12), trailingSlash = path12.slice(-1) === "/";
-          path12 = PATH.normalizeArray(path12.split("/").filter((p) => !!p), !isAbsolute4).join("/");
-          if (!path12 && !isAbsolute4) {
+          var isAbsolute6 = PATH.isAbs(path12), trailingSlash = path12.slice(-1) === "/";
+          path12 = PATH.normalizeArray(path12.split("/").filter((p) => !!p), !isAbsolute6).join("/");
+          if (!path12 && !isAbsolute6) {
             path12 = ".";
           }
           if (path12 && trailingSlash) {
             path12 += "/";
           }
-          return (isAbsolute4 ? "/" : "") + path12;
+          return (isAbsolute6 ? "/" : "") + path12;
         }, dirname: (path12) => {
           var result = PATH.splitPath(path12), root = result[0], dir = result[1];
           if (!root && !dir) {
@@ -1576,12 +1576,12 @@ var require_libpg_query = __commonJS({
             throw new FS.ErrnoError(75);
           }
           var old_node = FS.lookupNode(old_dir, old_name);
-          var relative8 = PATH_FS.relative(old_path, new_dirname);
-          if (relative8.charAt(0) !== ".") {
+          var relative9 = PATH_FS.relative(old_path, new_dirname);
+          if (relative9.charAt(0) !== ".") {
             throw new FS.ErrnoError(28);
           }
-          relative8 = PATH_FS.relative(new_path, old_dirname);
-          if (relative8.charAt(0) !== ".") {
+          relative9 = PATH_FS.relative(new_path, old_dirname);
+          if (relative9.charAt(0) !== ".") {
             throw new FS.ErrnoError(55);
           }
           var new_node;
@@ -6143,6 +6143,9 @@ function readFile(abs, overrides) {
     return void 0;
   }
 }
+function fingerprintFor(base, occurrence) {
+  return (0, import_node_crypto.createHash)("sha1").update(`${base}\0${occurrence}`).digest("hex").slice(0, 16);
+}
 async function runCheck(opts) {
   await initParser();
   const cwd = path5.resolve(opts.cwd);
@@ -6193,7 +6196,7 @@ async function runCheck(opts) {
     const base = `${r.ruleId}\0${r.file}\0${r.anchor}`;
     const n = seen.get(base) ?? 0;
     seen.set(base, n + 1);
-    const fingerprint = (0, import_node_crypto.createHash)("sha1").update(`${base}\0${n}`).digest("hex").slice(0, 16);
+    const fingerprint = fingerprintFor(base, n);
     if (only && !only.has(r.file)) continue;
     const finding = {
       ruleId: r.ruleId,
@@ -6218,6 +6221,14 @@ async function runCheck(opts) {
       break;
     }
     if (baseline.has(fingerprint)) finding.baselined = true;
+    else if (opts.localBaseline && baseline.size && config.dir !== cwd) {
+      const local = toPosix(path5.relative(config.dir, path5.resolve(cwd, r.file)));
+      if (!local.startsWith("../") && !path5.isAbsolute(local)) {
+        const localBase = `${r.ruleId}\0${local}\0${r.anchor}`;
+        const localPrint = fingerprintFor(localBase, n);
+        if (baseline.has(localPrint)) finding.baselined = true;
+      }
+    }
     findings.push(finding);
   }
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
@@ -6433,18 +6444,22 @@ function locate(lines, pattern, start, eof = false) {
       if (pattern.every((line, j) => normalize2(line) === normalize2(lines[i + j]))) return i;
     }
   }
-  throw new Error("Cannot reconstruct apply_patch: context did not match");
+  return -1;
 }
 function update(text, body) {
   const lines = text.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
   const result = [];
+  const appends = [];
   let cursor = 0;
+  let search = 0;
   for (let i = 0; i < body.length; ) {
-    let start = cursor;
     if (body[i].startsWith("@@")) {
       const anchor = body[i++].slice(2).trimStart();
-      if (anchor) start = locate(lines, [anchor], cursor) + 1;
+      if (anchor) {
+        search = locate(lines, [anchor], search) + 1;
+        if (!search) throw new Error("Cannot reconstruct apply_patch: anchor did not match");
+      }
     }
     const before = [];
     const after = [];
@@ -6457,15 +6472,40 @@ function update(text, body) {
     if (!before.length && !after.length) throw new Error("Empty apply_patch hunk");
     const eof = body[i] === "*** End of File";
     if (eof) i++;
-    const at = locate(lines, before, start, eof);
+    if (!before.length) {
+      appends.push(after.join("\n"));
+      continue;
+    }
+    let at = locate(lines, before, search, eof);
+    if (at < 0 && before.at(-1) === "") {
+      before.pop();
+      if (after.at(-1) === "") after.pop();
+      at = locate(lines, before, search, eof);
+    }
+    if (at < 0) throw new Error("Cannot reconstruct apply_patch: context did not match");
     if (at > cursor) result.push(lines.slice(cursor, at).join("\n"));
     if (after.length) result.push(after.join("\n"));
     cursor = at + before.length;
+    search = cursor;
   }
   if (cursor < lines.length) result.push(lines.slice(cursor).join("\n"));
-  return result.join("\n") + "\n";
+  return result.concat(appends).join("\n") + "\n";
 }
-function patchFiles(command, cwd) {
+function inProject(root, file) {
+  const rel2 = path7.relative(root, file);
+  if (path7.isAbsolute(rel2) || rel2 === ".." || rel2.startsWith(".." + path7.sep)) return false;
+  let current = root;
+  for (const part of rel2.split(path7.sep)) {
+    current = path7.join(current, part);
+    const stat = fs6.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (stat.isSymbolicLink()) return false;
+    if (current === file && !stat.isFile()) return false;
+  }
+  return true;
+}
+function patchFiles(command, cwd, root) {
+  const renamed = /* @__PURE__ */ new Set();
   const lines = command.trim().split(/\r?\n/);
   if (lines.shift() !== "*** Begin Patch" || lines.pop() !== "*** End Patch") throw new Error("Invalid apply_patch envelope");
   const files = /* @__PURE__ */ new Map();
@@ -6474,13 +6514,17 @@ function patchFiles(command, cwd) {
     if (!header) throw new Error("Invalid apply_patch header");
     const file = path7.resolve(cwd, header[2]);
     if (header[1] === "Delete") {
-      files.set(file, null);
+      if (inProject(root, file)) files.set(file, null);
       continue;
     }
     let target = file;
     if (lines[i]?.startsWith("*** Move to: ")) target = path7.resolve(cwd, lines[i++].slice(13));
     const start = i;
     while (i < lines.length && (!lines[i].startsWith("*** ") || lines[i] === "*** End of File")) i++;
+    if (!inProject(root, file) || target !== file && !inProject(root, target)) {
+      process.stderr.write("supabase-guardrails: skipped patch path outside the project or through a link\n");
+      continue;
+    }
     const body = lines.slice(start, i);
     if (header[1] === "Add") {
       if (body.some((line) => !line.startsWith("+"))) throw new Error("Invalid apply_patch addition");
@@ -6488,11 +6532,14 @@ function patchFiles(command, cwd) {
     } else {
       const current = files.has(file) ? files.get(file) : fs6.readFileSync(file, "utf8");
       if (current == null) throw new Error("Missing apply_patch source");
-      if (target !== file) files.set(file, null);
+      if (target !== file) {
+        files.set(file, null);
+        if (path7.dirname(target) === path7.dirname(file) && target.endsWith(".sql")) renamed.add(file);
+      }
       files.set(target, update(current, body));
     }
   }
-  return files;
+  return { files, renamed };
 }
 function codexRoot(cwd) {
   for (let dir = cwd; ; dir = path7.dirname(dir)) {
@@ -6617,7 +6664,8 @@ function formatMarkdownSummary(findings, failOn) {
 }
 function formatAgentMessage(findings, ctx) {
   const list = findings.slice().sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.line - b.line).slice(0, 6);
-  const problems = `${list.length} high-severity database safety problem${list.length === 1 ? "" : "s"}`;
+  const level = list.every((f) => f.severity === "high") ? "high-severity " : "";
+  const problems = `${list.length} ${level}database safety problem${list.length === 1 ? "" : "s"}`;
   const next = ctx.what === "command" || ctx.what === "SQL" ? "Nothing was executed. Follow the fix below: retry only with the corrected version, or stop and tell the user if the fix says the agent should not run this." : `Nothing was written. Fix the problem${list.length === 1 ? "" : "s"} below and retry right away; keep the rest of your change as it is.`;
   const head = ctx.action === "blocked" ? `supabase-guardrails BLOCKED this ${ctx.what} (${ctx.target}): ${problems}. ${next}` : `supabase-guardrails found ${list.length} possible database safety problem${list.length === 1 ? "" : "s"} in ${ctx.target}. The ${ctx.what} went through. Unless the user asked for exactly this, fix it now using the snippet below.`;
   const body = list.map((f, i) => {
@@ -6770,8 +6818,9 @@ function effectiveCwd(command, cwd) {
 function migrationWriteTarget(command, cwd, resolveRelative) {
   for (const match of command.matchAll(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]+\.sql)/g)) {
     const target = path8.resolve(cwd, match[1]);
-    if (resolveRelative && /\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(target))) return target;
-    if (/supabase\/migrations\/.+\.sql$/.test(match[1])) return target;
+    const append = match[0].startsWith(">>") || /^tee\s+-a\s/.test(match[0]);
+    if (resolveRelative && /\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(target))) return { target, append };
+    if (/supabase\/migrations\/.+\.sql$/.test(match[1])) return { target, append };
   }
   return void 0;
 }
@@ -6791,7 +6840,7 @@ async function analyzeCommand(command, hookCwd, config, projectRoot2) {
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
     const root = findSupabaseRoot(cwd, path8.parse(cwd).root);
     if (root) {
-      const res = await runCheck({ cwd: projectRoot2 ?? cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
+      const res = await runCheck({ cwd: projectRoot2 ?? cwd, localBaseline: !!projectRoot2, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
       if (blocking.length > 0) {
         const list = blocking.slice(0, 8).map((f) => `  - ${f.file}:${f.line} ${f.ruleId}: ${f.message}`).join("\n");
@@ -6810,18 +6859,24 @@ ${list}`,
   if (deleted) {
     findings.push(migrationDeletion(deleted[0].trim()));
   }
-  const target = migrationWriteTarget(cmd, cwd, !!projectRoot2);
-  if (target) {
+  const write = migrationWriteTarget(cmd, cwd, !!projectRoot2);
+  if (write) {
+    const { target, append } = write;
     const root = findSupabaseRoot(path8.dirname(target), path8.parse(target).root);
     const sql = extractSql(cmd, cwd).join(";\n");
     if (root && sql.trim()) {
       if (projectRoot2 && path8.dirname(target) === path8.join(root, "supabase", "migrations")) {
+        let content = sql;
+        if (append && inProject(projectRoot2, target) && fs7.existsSync(target)) {
+          content = fs7.readFileSync(target, "utf8") + sql;
+        }
         const res = await runCheck({
           cwd: projectRoot2,
           config,
+          localBaseline: true,
           sqlFiles: migrationFiles(root),
           otherFiles: [],
-          overrides: /* @__PURE__ */ new Map([[target, sql]]),
+          overrides: /* @__PURE__ */ new Map([[target, content]]),
           onlyFiles: /* @__PURE__ */ new Set([target])
         });
         findings.push(...activeFindings(res.findings));
@@ -6878,7 +6933,7 @@ function normalize(payload, dialect, root) {
   const input = parseMaybeJson(payload.tool_input);
   if (dialect === "codex") {
     if (event !== "PreToolUse") return { kind: "none" };
-    if (tool === "apply_patch") return { kind: "patch", files: patchFiles(input.command, path9.resolve(payload.cwd || process.cwd())) };
+    if (tool === "apply_patch") return { kind: "patch", patch: patchFiles(input.command, path9.resolve(payload.cwd || process.cwd()), root) };
     if (tool !== "Bash" && !/^mcp__.+__(execute_sql|apply_migration)$/.test(tool)) return { kind: "none" };
   }
   const isPost = /^(postToolUse|PostToolUse|PostToolUseFailure)$/.test(event);
@@ -7065,14 +7120,16 @@ async function existingDynamicSqlNotice(root, excludeFile, config, payload) {
   const more = findings.length > 5 ? ` and ${findings.length - 5} more` : "";
   return `Separate from this change, dynamic_sql_injection findings remain in ${shown}${more}. Whether to fix them depends on the request, but mention in the PR description that they remain.`;
 }
-async function checkPatch(files, root) {
+async function checkPatch({ files, renamed }, root) {
   const groups = /* @__PURE__ */ new Map();
   const warnings = [];
   const findings = [];
   for (const [file, content] of files) {
     if (!isCheckable(file)) continue;
     const dir = path9.dirname(file);
+    if (!groups.has(dir)) groups.set(dir, /* @__PURE__ */ new Map());
     if (content === null) {
+      if (renamed.has(file)) continue;
       if (/\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(file))) {
         const config = configFor(dir, root);
         if (isIgnoredPath(file, config)) continue;
@@ -7082,45 +7139,47 @@ async function checkPatch(files, root) {
       }
       continue;
     }
-    if (!groups.has(dir)) groups.set(dir, /* @__PURE__ */ new Map());
     groups.get(dir).set(file, content);
   }
   for (const [dir, overrides] of groups) {
     const config = configFor(dir, root);
     const sb = toPosix(dir).endsWith("/supabase/migrations") ? findSupabaseRoot(dir, root) : void 0;
-    const existing = sb ? migrationFiles(sb) : [];
+    const existing = sb ? migrationFiles(sb).filter((file) => inProject(root, file)) : [];
     const sqlFiles = existing.filter((file) => !files.has(file));
-    const onlyFiles = new Set(overrides.keys());
-    const res = await runCheck({ cwd: root, config, overrides, sqlFiles, otherFiles: [], onlyFiles });
-    const medium = [];
-    for (const f of activeFindings(res.findings)) {
-      if (SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem) findings.push(f);
-      else if (f.severity === "medium") medium.push(f);
+    const res = await runCheck({ cwd: root, config, localBaseline: true, overrides, sqlFiles, otherFiles: [] });
+    const active = activeFindings(res.findings);
+    if (!active.length) continue;
+    const previous = [...overrides.keys()].filter((file) => fs8.existsSync(file));
+    const known = /* @__PURE__ */ new Map();
+    if (existing.length || previous.length) {
+      const before = await runCheck({
+        cwd: root,
+        config,
+        localBaseline: true,
+        sqlFiles: [...existing, ...previous.filter((file) => file.endsWith(".sql"))],
+        otherFiles: previous.filter((file) => !file.endsWith(".sql"))
+      });
+      for (const f of activeFindings(before.findings)) known.set(f.fingerprint, SEVERITY_RANK[f.severity]);
     }
-    if (!medium.length || findings.length) continue;
-    const previous = [...onlyFiles].filter((file) => fs8.existsSync(file));
-    if (!previous.length) {
-      warnings.push(...medium);
-      continue;
+    for (const f of active) {
+      const blocking = SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn] || f.ignoreProblem;
+      const touched = overrides.has(path9.resolve(root, f.file));
+      const unchanged = (known.get(f.fingerprint) ?? -1) >= SEVERITY_RANK[f.severity];
+      if (unchanged && !(blocking && touched)) continue;
+      if (blocking) findings.push(f);
+      else if (f.severity === "medium") warnings.push(f);
     }
-    const before = await runCheck({
-      cwd: root,
-      config,
-      onlyFiles,
-      sqlFiles: [...existing, ...previous.filter((file) => file.endsWith(".sql"))],
-      otherFiles: previous.filter((file) => !file.endsWith(".sql"))
-    });
-    const known = new Set(activeFindings(before.findings).filter((f) => f.severity === "medium").map((f) => f.fingerprint));
-    warnings.push(...medium.filter((f) => !known.has(f.fingerprint)));
   }
   const target = [...files.keys()].map((file) => toPosix(path9.relative(root, file))).join(", ");
   if (!findings.length && warnings.length) return { phase: "pre", decision: "ask", findings: warnings, target, what: "edit" };
-  return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target, what: "edit", showFile: files.size > 1 };
+  const showFile = files.size > 1 || findings.some((f) => !files.has(path9.resolve(root, f.file)));
+  const notice = warnings.length ? codexAdvice(warnings) : void 0;
+  return { phase: "pre", decision: findings.length ? "deny" : "allow", findings, target, what: "edit", showFile, notice };
 }
 async function evaluate(action, root, payload, dialect) {
   switch (action.kind) {
     case "patch":
-      return checkPatch(action.files, root);
+      return checkPatch(action.patch, root);
     case "write": {
       const abs = path9.resolve(root, action.filePath);
       if (!isCheckable(abs)) return void 0;
@@ -7145,7 +7204,8 @@ async function evaluate(action, root, payload, dialect) {
       if (dialect === "codex" && verdict.decision !== "deny") {
         for (const { body, prefix } of shellPatches(action.command)) {
           try {
-            const patch = await checkPatch(patchFiles(body, effectiveCwd(prefix, cwd)), root);
+            const patchCwd = effectiveCwd(prefix.replaceAll("\n", ";"), cwd);
+            const patch = await checkPatch(patchFiles(body, patchCwd, root), root);
             if (patch.decision === "deny") return patch;
             if (patch.decision === "ask") {
               verdict.decision = "ask";
@@ -7210,14 +7270,21 @@ async function evaluate(action, root, payload, dialect) {
       return { phase: "post", decision: findings.length ? "ask" : "allow", findings, target: `${files.join(", ")} (changed by the shell command)`, what: "write", showFile: true };
     }
     case "sql": {
-      const config = loadConfig(root);
+      const cwd = dialect === "codex" ? path9.resolve(payload.cwd || root) : root;
+      const config = dialect === "codex" ? configFor(cwd, root) : loadConfig(root);
       const mcpConfig = { ...config, supabase: config.supabase ?? true };
       const label = action.tool === "apply_migration" ? `(MCP apply_migration${action.migrationName ? `: ${action.migrationName}` : ""})` : "(MCP execute_sql)";
-      const sbRoot = findSupabaseRoot(root, root);
+      const sbRoot = findSupabaseRoot(cwd, root);
       const findings = action.tool === "apply_migration" && sbRoot ? await analyzeSqlText(action.sql, root, mcpConfig, { kind: "migration", label, supabaseRoot: sbRoot }) : await analyzeSqlText(action.sql, root, mcpConfig, { kind: "adhoc", label });
       const active = activeFindings(findings);
       const decision = decide(active, config.failOn);
-      return { phase: "pre", decision: decision === "ask" && dialect !== "codex" ? "allow" : decision, findings: active.filter((f) => f.severity !== "low"), target: label, what: "SQL" };
+      return {
+        phase: "pre",
+        decision: decision === "ask" && dialect !== "codex" ? "allow" : decision,
+        findings: dialect === "codex" && decision === "deny" ? active : active.filter((f) => f.severity !== "low"),
+        target: label,
+        what: "SQL"
+      };
     }
     default:
       return void 0;
@@ -7254,6 +7321,14 @@ function claimOnce(payload, phase) {
     return false;
   }
 }
+function codexAdvice(findings) {
+  return findings.map((f) => {
+    const where = f.line > 0 ? ` ${f.file}:${f.line}` : "";
+    return `[${f.ruleId}]${where} ${f.message}
+${f.why}
+${f.fix}`;
+  }).join("\n\n");
+}
 function render(dialect, event, outcome) {
   const isPreEvent = CURSOR_PRE_EVENTS.has(event) || event === "PreToolUse";
   if (!outcome || outcome.decision === "allow" || outcome.findings.length === 0) {
@@ -7278,15 +7353,13 @@ ${outcome.notice}`;
     return { stdout: JSON.stringify(out), exitCode: 0, decision: "context" };
   }
   const action = outcome.decision === "deny" ? "blocked" : "warning";
-  const agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what, showFile: outcome.showFile });
+  let agentMessage = formatAgentMessage(outcome.findings, { action, target: outcome.target, what: outcome.what, showFile: outcome.showFile });
+  if (outcome.notice) agentMessage += `
+
+${outcome.notice}`;
   const userMessage = formatUserMessage(outcome.findings, action);
   if (dialect === "codex" && outcome.decision === "ask") {
-    const additionalContext = outcome.findings.map((f) => {
-      const where = f.line > 0 ? ` ${f.file}:${f.line}` : "";
-      return `[${f.ruleId}]${where} ${f.message}
-${f.why}
-${f.fix}`;
-    }).join("\n\n");
+    const additionalContext = codexAdvice(outcome.findings);
     return {
       stdout: JSON.stringify({ systemMessage: userMessage, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }),
       exitCode: 0,

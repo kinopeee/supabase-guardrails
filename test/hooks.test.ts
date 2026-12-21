@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
+import { patchFiles } from "../src/codex";
 import { runCheck } from "../src/check";
 import { runHook } from "../src/hooks";
 import { effectiveCwd, possibleDirs } from "../src/shell";
@@ -1018,5 +1019,128 @@ describe("Codex CLI PreToolUse", () => {
     expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain(file);
     expect((await replay("bash", command.slice(0, -5), cwd)).stdout).toBe("");
     expect((await replay("bash", command + "\nsupabase db reset --linked", cwd)).decision).toBe("deny");
+  });
+
+  const view = "create view public.message_view as select * from public.messages;";
+  const enable = "alter table public.messages enable row level security;";
+  const later = "supabase/migrations/20260203000000_secure.sql";
+
+  it.each(["edit", "delete"])("reports newly unprotected tables in untouched migrations after %s", async kind => {
+    fs.writeFileSync(path.join(project, file), VULNERABLE);
+    fs.writeFileSync(path.join(project, later), enable);
+    const body = kind === "edit" ? `*** Update File: ${later}\n@@\n-${enable}\n+-- revised` : `*** Delete File: ${later}`;
+    const result = await replay("update", patch(body));
+    expect(result.decision).toBe("deny");
+    expect(result.stdout).toContain("rls_disabled_in_public");
+    expect(result.stdout).toContain(file);
+    if (kind === "delete") expect(result.stdout).toContain("migration_file_deleted");
+  });
+
+  it("does not block an unrelated patch for old findings in another file", async () => {
+    fs.writeFileSync(path.join(project, file), VULNERABLE);
+    expect((await replay("add", patch(`*** Add File: ${later}\n+-- unrelated`))).stdout).toBe("");
+  });
+
+  it("keeps deletion advice when another file blocks the patch", async () => {
+    const result = await replay("add", patch(`*** Delete File: ${later}\n${add}`));
+    expect(result.decision).toBe("deny");
+    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason).toContain("migration_file_deleted");
+  });
+
+  it("distinguishes a migration rename from removal", async () => {
+    fs.writeFileSync(path.join(project, file), FIXED);
+    const move = (to: string) => replay("update", patch(`*** Update File: ${file}\n*** Move to: ${to}\n@@\n+-- moved`));
+    expect((await move(later)).stdout).toBe("");
+    expect((await move("archive.sql")).stdout).toContain("migration_file_deleted");
+  });
+
+  it.each(["@@\n-old\n+new\n ", "@@\n+footer\n@@\n-old\n+new"])("checks remaining files after a valid hunk %s", async hunk => {
+    fs.writeFileSync(path.join(project, "example.txt"), "old\n");
+    const result = await replay("update", patch(`*** Update File: example.txt\n${hunk}\n${add}`));
+    expect(result.decision).toBe("deny");
+  });
+
+  it("queues anchored additions at EOF and searches for later edits after the anchor", () => {
+    const name = path.join(project, "example.txt");
+    fs.writeFileSync(name, "first\nheader\nfirst\nlast\n");
+    const input = patch("*** Update File: example.txt\n@@ header\n+footer\n@@\n-first\n+changed");
+    expect(patchFiles(input, project, project).files.get(name)).toBe("first\nheader\nchanged\nlast\nfooter\n");
+  });
+
+  it("skips paths outside the checkout without losing the other checks", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "external-"));
+    fs.writeFileSync(path.join(outside, "example.sql"), "outside\n");
+    fs.symlinkSync(outside, path.join(project, "linked"), "dir");
+    for (const name of [path.join(outside, "example.sql"), path.relative(project, path.join(outside, "example.sql")), "linked/example.sql"]) {
+      const result = await replay("update", patch(`*** Update File: ${name}\n@@\n-nonexistent\n+text\n${add}`));
+      expect(result.decision).toBe("deny");
+      expect(result.stdout).not.toContain("example.sql");
+    }
+  });
+
+  it.each([">>", "tee -a"])("preserves the migration before a shell append with %s", async operator => {
+    fs.mkdirSync(path.join(project, ".git"));
+    fs.writeFileSync(path.join(project, file), FIXED);
+    const cmd = operator === ">>" ? `cat >> ${file}` : `tee -a ${file}`;
+    const result = await replay("bash", `${cmd} <<'SQL'\n${view}\nSQL`);
+    expect(result.decision).toBe("deny");
+    expect(result.stdout).toContain("security_definer_view");
+    expect((await replay("bash", `cat > ${file} <<'SQL'\n${view}\nSQL`)).decision).toBe("context");
+  });
+
+  function nestedApp() {
+    fs.mkdirSync(path.join(project, ".git"));
+    const dir = path.join(project, "apps/web");
+    fs.mkdirSync(path.join(dir, "supabase/migrations"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "supabase-guardrails.json"), "{}");
+    return dir;
+  }
+
+  it("honors an app-local baseline while displaying repo-relative paths", async () => {
+    const cwd = nestedApp();
+    const abs = path.join(cwd, file);
+    fs.writeFileSync(abs, VULNERABLE);
+    const { findings } = await runCheck({ cwd, sqlFiles: [abs], otherFiles: [] });
+    expect((await replay("bash", "supabase db push", cwd)).stdout).toContain("apps/web/" + file);
+    fs.writeFileSync(path.join(cwd, ".supabase-guardrails-baseline.json"), JSON.stringify({ findings }));
+    expect((await replay("bash", "supabase db push", cwd)).decision).toBe("allow");
+    expect((await replay("update", patch(`*** Update File: ${file}\n@@\n+-- unrelated`), cwd)).decision).toBe("allow");
+  });
+
+  function mcp(cwd: string, query: string, tool = "execute_sql") {
+    return runHook(JSON.stringify({ cwd, hook_event_name: "PreToolUse", tool_name: "mcp__dev__" + tool, tool_input: { query } }), { hint: "codex" });
+  }
+
+  it("respects app config on MCP calls and handles ask and low thresholds", async () => {
+    const cwd = nestedApp();
+    expect((await mcp(cwd, medium)).decision).toBe("context");
+    const config = path.join(cwd, "supabase-guardrails.json");
+    fs.writeFileSync(config, JSON.stringify({ rules: { function_search_path_mutable: "off" } }));
+    expect((await mcp(cwd, medium)).stdout).toBe("");
+    fs.writeFileSync(config, JSON.stringify({ failOn: "low", rules: { function_search_path_mutable: "low" } }));
+    expect((await mcp(cwd, medium)).decision).toBe("deny");
+  });
+
+  it("honors a low-only MCP denial", async () => {
+    fs.writeFileSync(path.join(project, "supabase-guardrails.json"), JSON.stringify({ failOn: "low", rules: { function_search_path_mutable: "low" } }));
+    const result = await mcp(project, medium);
+    expect(result.decision).toBe("deny");
+    expect(result.stdout).toContain("[LOW]");
+    expect(result.stdout).not.toContain("high-severity");
+  });
+
+  it("uses the nearest migration history for MCP from an app subdirectory", async () => {
+    const cwd = nestedApp();
+    fs.writeFileSync(path.join(cwd, file), FIXED);
+    const result = await mcp(path.join(cwd, "supabase"), view, "apply_migration");
+    expect(result.decision).toBe("deny");
+    expect(result.stdout).toContain("security_definer_view");
+  });
+
+  it("follows cd on a new line before a patch", async () => {
+    const cwd = nestedApp();
+    fs.writeFileSync(path.join(cwd, "supabase-guardrails.json"), JSON.stringify({ rules: { rls_disabled_in_public: "off" } }));
+    const result = await replay("bash", `echo ready\ncd apps/web\napply_patch <<'EOF'\n${patch(add)}\nEOF`);
+    expect(result.stdout).toBe("");
   });
 });

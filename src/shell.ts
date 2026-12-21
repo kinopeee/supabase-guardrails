@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { inProject } from "./codex";
 import { activeFindings, runCheck } from "./check";
 import type { Config } from "./config";
 import { findSupabaseRoot, migrationFiles, toPosix } from "./project";
@@ -156,12 +157,13 @@ export function effectiveCwd(command: string, cwd: string): string {
   return dirs[dirs.length - 1];
 }
 
-function migrationWriteTarget(command: string, cwd: string, resolveRelative: boolean): string | undefined {
+function migrationWriteTarget(command: string, cwd: string, resolveRelative: boolean): { target: string; append: boolean } | undefined {
   for (const match of command.matchAll(/(?:>>?|\btee\s+(?:-a\s+)?)\s*['"]?([^\s'";&|]+\.sql)/g)) {
     const target = path.resolve(cwd, match[1]);
+    const append = match[0].startsWith(">>") || /^tee\s+-a\s/.test(match[0]);
     // In a Codex session below the Git root the command may only name the file.
-    if (resolveRelative && /\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(target))) return target;
-    if (/supabase\/migrations\/.+\.sql$/.test(match[1])) return target;
+    if (resolveRelative && /\/supabase\/migrations\/[^/]+\.sql$/.test(toPosix(target))) return { target, append };
+    if (/supabase\/migrations\/.+\.sql$/.test(match[1])) return { target, append };
   }
   return undefined;
 }
@@ -184,7 +186,7 @@ export async function analyzeCommand(command: string, hookCwd: string, config: C
   if (/\bsupabase\s+(?:[^\n;&|]*\s)?db\s+push\b/.test(cmd) && !/--dry-run\b/.test(cmd)) {
     const root = findSupabaseRoot(cwd, path.parse(cwd).root);
     if (root) {
-      const res = await runCheck({ cwd: projectRoot ?? cwd, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
+      const res = await runCheck({ cwd: projectRoot ?? cwd, localBaseline: !!projectRoot, sqlFiles: migrationFiles(root), otherFiles: [], config, remoteTarget: true });
       const blocking = activeFindings(res.findings).filter((f) => SEVERITY_RANK[f.severity] >= SEVERITY_RANK[config.failOn]);
       if (blocking.length > 0) {
         const list = blocking.slice(0, 8).map((f) => `  - ${f.file}:${f.line} ${f.ruleId}: ${f.message}`).join("\n");
@@ -205,16 +207,21 @@ export async function analyzeCommand(command: string, hookCwd: string, config: C
   }
 
   // Writing a migration through the shell (cat > file <<EOF, tee, echo >>) gets the same check as a file write.
-  const target = migrationWriteTarget(cmd, cwd, !!projectRoot);
-  if (target) {
+  const write = migrationWriteTarget(cmd, cwd, !!projectRoot);
+  if (write) {
+    const { target, append } = write;
     const root = findSupabaseRoot(path.dirname(target), path.parse(target).root);
     const sql = extractSql(cmd, cwd).join(";\n");
     if (root && sql.trim()) {
       if (projectRoot && path.dirname(target) === path.join(root, "supabase", "migrations")) {
-        // Baseline fingerprints include the real path. A pending MCP migration has no such path.
+        // A redirect replaces the migration, while >> and tee -a keep its earlier statements.
+        let content = sql;
+        if (append && inProject(projectRoot, target) && fs.existsSync(target)) {
+          content = fs.readFileSync(target, "utf8") + sql;
+        }
         const res = await runCheck({
-          cwd: projectRoot, config, sqlFiles: migrationFiles(root), otherFiles: [],
-          overrides: new Map([[target, sql]]), onlyFiles: new Set([target]),
+          cwd: projectRoot, config, localBaseline: true, sqlFiles: migrationFiles(root), otherFiles: [],
+          overrides: new Map([[target, content]]), onlyFiles: new Set([target]),
         });
         findings.push(...activeFindings(res.findings));
       } else {

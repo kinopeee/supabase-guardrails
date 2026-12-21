@@ -18,7 +18,9 @@ The local command runs before the tool. It calls `hook.cjs hook codex` and reads
 | `apply_patch` | Patch text in `tool_input.command` | Rebuild the files in memory and check proposed migrations together |
 | `mcp__<server>__execute_sql` and `mcp__<server>__apply_migration` | `tool_input.query` | Treat SQL as Supabase SQL unless the project sets `supabase: false` |
 
-Codex resolves relative paths from the working directory. It looks for project settings up to the nearest Git root and uses paths relative to that root for the baseline. Outside Git, the working directory is the root.
+Codex resolves relative paths from the working directory. It looks for project settings up to the nearest Git root and uses paths relative to that root for the baseline. It also recognizes a baseline generated from the folder of a nested app’s own configuration. Outside Git, the working directory is the root.
+
+Codex checks a patch against the other migrations in the same folder. Removing an RLS setting can cause a new finding on an earlier file. Moving a migration within its folder does not count as deleting it. The patch reader skips paths outside the project and paths through symbolic links.
 
 With the default settings, a patch that adds a medium finding sends the agent advice in `additionalContext`. An existing medium finding that just moves to another line stays quiet. Low findings stay quiet too. The shell check also reads simple `apply_patch` heredocs in Bash commands. It cannot reconstruct a patch built from variables at run time.
 
@@ -34,7 +36,7 @@ See [Codex verification](verification.md#codex-cli) for live results and limits.
 | --- | --- | --- | --- |
 | Write or edit a `.sql`, `.env*` or code file | `preToolUse` (`Write`) | `PreToolUse` (`Write`, `Edit`, `MultiEdit`) | write is denied |
 | Same file after it was written | `postToolUse` | `PostToolUse` | medium findings are added to the agent's context |
-| Shell command (`supabase`, `psql`, `pgcli`, writes into `supabase/migrations`) | `beforeShellExecution` | `PreToolUse` (`Bash`) | command is denied; deleting a migration asks |
+| Shell command (`supabase`, `psql`, `pgcli`, writes into `supabase/migrations`) | `beforeShellExecution` | `PreToolUse` (`Bash`) | command is denied. Cursor and Claude Code ask before deleting a migration. Codex only warns by default |
 | Migration or root `.env*` file changed by a shell command (`sed -i`, `python`, ...) | not checked | `PostToolUse` and `PostToolUseFailure` (`Bash`) | the agent is told to fix the file (`decision: "block"`) |
 | Supabase MCP `execute_sql` / `apply_migration` | `preToolUse` (`MCP:...`) | `PreToolUse` (`mcp__...`) | call is denied |
 

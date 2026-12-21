@@ -9,19 +9,23 @@ function locate(lines: string[], pattern: string[], start: number, eof = false):
       if (pattern.every((line, j) => normalize(line) === normalize(lines[i + j]))) return i;
     }
   }
-  throw new Error("Cannot reconstruct apply_patch: context did not match");
+  return -1;
 }
 
 function update(text: string, body: string[]): string {
   const lines = text.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
   const result: string[] = [];
+  const appends: string[] = [];
   let cursor = 0;
+  let search = 0;
   for (let i = 0; i < body.length;) {
-    let start = cursor;
     if (body[i].startsWith("@@")) {
       const anchor = body[i++].slice(2).trimStart();
-      if (anchor) start = locate(lines, [anchor], cursor) + 1;
+      if (anchor) {
+        search = locate(lines, [anchor], search) + 1;
+        if (!search) throw new Error("Cannot reconstruct apply_patch: anchor did not match");
+      }
     }
     const before: string[] = [];
     const after: string[] = [];
@@ -34,17 +38,50 @@ function update(text: string, body: string[]): string {
     if (!before.length && !after.length) throw new Error("Empty apply_patch hunk");
     const eof = body[i] === "*** End of File";
     if (eof) i++;
-    const at = locate(lines, before, start, eof);
+    // Codex queues pure additions at EOF without consuming the rest of the source.
+    if (!before.length) {
+      appends.push(after.join("\n"));
+      continue;
+    }
+    let at = locate(lines, before, search, eof);
+    if (at < 0 && before.at(-1) === "") {
+      // A final blank context line can stand for the terminating newline.
+      before.pop();
+      if (after.at(-1) === "") after.pop();
+      at = locate(lines, before, search, eof);
+    }
+    if (at < 0) throw new Error("Cannot reconstruct apply_patch: context did not match");
     if (at > cursor) result.push(lines.slice(cursor, at).join("\n"));
     if (after.length) result.push(after.join("\n"));
     cursor = at + before.length;
+    search = cursor;
   }
   if (cursor < lines.length) result.push(lines.slice(cursor).join("\n"));
-  return result.join("\n") + "\n";
+  return result.concat(appends).join("\n") + "\n";
 }
 
-/** Reconstruct the whole patch in memory. A null entry removes a migration from replay. */
-export function patchFiles(command: string, cwd: string): Map<string, string | null> {
+/** Check each existing component before reading. New files need not exist yet. */
+export function inProject(root: string, file: string): boolean {
+  const rel = path.relative(root, file);
+  if (path.isAbsolute(rel) || rel === ".." || rel.startsWith(".." + path.sep)) return false;
+  let current = root;
+  for (const part of rel.split(path.sep)) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (stat.isSymbolicLink()) return false;
+    if (current === file && !stat.isFile()) return false;
+  }
+  return true;
+}
+
+export interface Patch {
+  files: Map<string, string | null>;
+  renamed: Set<string>;
+}
+
+export function patchFiles(command: string, cwd: string, root: string): Patch {
+  const renamed = new Set<string>();
   const lines = command.trim().split(/\r?\n/);
   if (lines.shift() !== "*** Begin Patch" || lines.pop() !== "*** End Patch") throw new Error("Invalid apply_patch envelope");
   const files = new Map<string, string | null>();
@@ -53,13 +90,17 @@ export function patchFiles(command: string, cwd: string): Map<string, string | n
     if (!header) throw new Error("Invalid apply_patch header");
     const file = path.resolve(cwd, header[2]);
     if (header[1] === "Delete") {
-      files.set(file, null);
+      if (inProject(root, file)) files.set(file, null);
       continue;
     }
     let target = file;
     if (lines[i]?.startsWith("*** Move to: ")) target = path.resolve(cwd, lines[i++].slice(13));
     const start = i;
     while (i < lines.length && (!lines[i].startsWith("*** ") || lines[i] === "*** End of File")) i++;
+    if (!inProject(root, file) || (target !== file && !inProject(root, target))) {
+      process.stderr.write("supabase-guardrails: skipped patch path outside the project or through a link\n");
+      continue;
+    }
     const body = lines.slice(start, i);
     if (header[1] === "Add") {
       if (body.some(line => !line.startsWith("+"))) throw new Error("Invalid apply_patch addition");
@@ -67,11 +108,14 @@ export function patchFiles(command: string, cwd: string): Map<string, string | n
     } else {
       const current = files.has(file) ? files.get(file) : fs.readFileSync(file, "utf8");
       if (current == null) throw new Error("Missing apply_patch source");
-      if (target !== file) files.set(file, null);
+      if (target !== file) {
+        files.set(file, null);
+        if (path.dirname(target) === path.dirname(file) && target.endsWith(".sql")) renamed.add(file);
+      }
       files.set(target, update(current, body));
     }
   }
-  return files;
+  return { files, renamed };
 }
 
 /** Worktrees have a .git file. Keep the session directory outside Git. */
