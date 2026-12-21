@@ -1252,7 +1252,13 @@ export function createFunctionSignature(node: any): string | undefined {
   return `${key(q)}(${inputParams(node).map((p) => p.signatureType).join(",")})`;
 }
 
-function dropObjectSignature(object: any): string | undefined {
+export interface DropFunctionTarget {
+  nameKey: string;
+  signature: string;
+  argsUnspecified: boolean;
+}
+
+function dropObjectTarget(object: any): DropFunctionTarget | undefined {
   const withArgs = object?.ObjectWithArgs ?? object;
   const q = listToName(nameList(withArgs?.objname));
   if (!q.name) return undefined;
@@ -1261,12 +1267,13 @@ function dropObjectSignature(object: any): string | undefined {
     const typeName = typeNameFromTypeName(typeNode);
     return `${normalizedType(typeName)}${typeNode?.arrayBounds?.length ? "[]" : ""}`;
   });
-  return `${key(q)}(${args.join(",")})`;
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${args.join(",")})`, argsUnspecified: withArgs?.args_unspecified === true };
 }
 
-export function dropFunctionSignatures(node: any): string[] {
+export function dropFunctionTargets(node: any): DropFunctionTarget[] {
   if (node?.removeType !== "OBJECT_FUNCTION") return [];
-  return (node.objects ?? []).map(dropObjectSignature).filter((s: string | undefined): s is string => s !== undefined);
+  return (node.objects ?? []).map(dropObjectTarget).filter((t: DropFunctionTarget | undefined): t is DropFunctionTarget => t !== undefined);
 }
 
 function datumList(pl: any): Array<{ refname: string; typeName: string; defaultVal?: any; lineno?: number }> {

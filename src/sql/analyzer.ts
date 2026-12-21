@@ -16,7 +16,7 @@ import {
   strVal,
   type QualifiedName,
 } from "./ast";
-import { analyzeDynamicSql, createFunctionSignature, dropFunctionSignatures, type DynamicCandidate } from "./dynamic-sql";
+import { analyzeDynamicSql, createFunctionSignature, dropFunctionTargets, type DynamicCandidate } from "./dynamic-sql";
 import { parseSql, type Statement } from "./parser";
 
 export interface SqlInput {
@@ -412,12 +412,19 @@ export function analyzeSql(files: SqlInput[], options: SqlOptions): RawFinding[]
               for (const [k, t] of tables) if (t.q.schema === schema) tables.delete(k);
             }
           } else if (n.removeType === "OBJECT_FUNCTION") {
-            const dropped = new Set(dropFunctionSignatures(n));
-            for (let i = dynamicCandidates.length - 1; i >= 0; i--) {
-              const candidate = dynamicCandidates[i];
-              if (candidate.kind !== "function") continue;
-              const signature = createFunctionSignature(candidate.node);
-              if (signature && dropped.has(signature)) dynamicCandidates.splice(i, 1);
+            for (const target of dropFunctionTargets(n)) {
+              const matching = dynamicCandidates
+                .map((candidate, index) => ({ candidate, index, signature: candidate.kind === "function" ? createFunctionSignature(candidate.node) : undefined }))
+                .filter((entry) => entry.signature !== undefined);
+              const remove = new Set<number>();
+              if (target.argsUnspecified) {
+                const sameName = matching.filter((entry) => entry.signature?.startsWith(`${target.nameKey}(`));
+                const signatures = new Set(sameName.map((entry) => entry.signature));
+                if (signatures.size === 1) for (const entry of sameName) remove.add(entry.index);
+              } else {
+                for (const entry of matching) if (entry.signature === target.signature) remove.add(entry.index);
+              }
+              for (const index of [...remove].sort((a, b) => b - a)) dynamicCandidates.splice(index, 1);
             }
           }
           break;

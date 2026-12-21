@@ -5086,7 +5086,7 @@ function createFunctionSignature(node) {
   if (!q.name) return void 0;
   return `${key(q)}(${inputParams(node).map((p) => p.signatureType).join(",")})`;
 }
-function dropObjectSignature(object) {
+function dropObjectTarget(object) {
   const withArgs = object?.ObjectWithArgs ?? object;
   const q = listToName(nameList(withArgs?.objname));
   if (!q.name) return void 0;
@@ -5095,11 +5095,12 @@ function dropObjectSignature(object) {
     const typeName = typeNameFromTypeName(typeNode);
     return `${normalizedType(typeName)}${typeNode?.arrayBounds?.length ? "[]" : ""}`;
   });
-  return `${key(q)}(${args.join(",")})`;
+  const nameKey = key(q);
+  return { nameKey, signature: `${nameKey}(${args.join(",")})`, argsUnspecified: withArgs?.args_unspecified === true };
 }
-function dropFunctionSignatures(node) {
+function dropFunctionTargets(node) {
   if (node?.removeType !== "OBJECT_FUNCTION") return [];
-  return (node.objects ?? []).map(dropObjectSignature).filter((s) => s !== void 0);
+  return (node.objects ?? []).map(dropObjectTarget).filter((t) => t !== void 0);
 }
 function datumList(pl) {
   return (pl?.datums ?? []).map((d) => d.PLpgSQL_var ?? d.PLpgSQL_row ?? d.PLpgSQL_rec).filter(Boolean).map((d) => ({ refname: String(d.refname ?? "").toLowerCase(), typeName: d.datatype?.PLpgSQL_type?.typname ?? "", defaultVal: d.default_val, lineno: d.lineno }));
@@ -5717,12 +5718,17 @@ function analyzeSql(files, options) {
               for (const [k, t] of tables) if (t.q.schema === schema) tables.delete(k);
             }
           } else if (n.removeType === "OBJECT_FUNCTION") {
-            const dropped = new Set(dropFunctionSignatures(n));
-            for (let i = dynamicCandidates.length - 1; i >= 0; i--) {
-              const candidate = dynamicCandidates[i];
-              if (candidate.kind !== "function") continue;
-              const signature = createFunctionSignature(candidate.node);
-              if (signature && dropped.has(signature)) dynamicCandidates.splice(i, 1);
+            for (const target of dropFunctionTargets(n)) {
+              const matching = dynamicCandidates.map((candidate, index) => ({ candidate, index, signature: candidate.kind === "function" ? createFunctionSignature(candidate.node) : void 0 })).filter((entry) => entry.signature !== void 0);
+              const remove = /* @__PURE__ */ new Set();
+              if (target.argsUnspecified) {
+                const sameName = matching.filter((entry) => entry.signature?.startsWith(`${target.nameKey}(`));
+                const signatures = new Set(sameName.map((entry) => entry.signature));
+                if (signatures.size === 1) for (const entry of sameName) remove.add(entry.index);
+              } else {
+                for (const entry of matching) if (entry.signature === target.signature) remove.add(entry.index);
+              }
+              for (const index of [...remove].sort((a, b) => b - a)) dynamicCandidates.splice(index, 1);
             }
           }
           break;
