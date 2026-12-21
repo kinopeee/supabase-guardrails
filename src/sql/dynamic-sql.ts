@@ -57,12 +57,14 @@ interface FunctionDef {
   dangerousParams: Set<number>;
   dangerousParamSeverity: Map<number, Severity>;
   paramUseKinds: Map<number, Set<SqlUseKind>>;
+  searchPath?: string[];
 }
 
 interface SqlFunctionDef {
   q: QualifiedName;
   params: ParamInfo[];
   body: string;
+  searchPath?: string[];
 }
 
 interface Ctx {
@@ -96,7 +98,7 @@ const SAFE_NO_ARG_FUNCS = new Set([
 ]);
 
 let activeSqlFunctions = new Map<string, SqlFunctionDef[]>();
-let activeSqlCallerSchema = "public";
+let activeSqlSearchPath: string[] | undefined;
 const evaluatingSqlFunctions = new Set<string>();
 
 function cloneValue(v: ValueInfo): ValueInfo {
@@ -239,25 +241,95 @@ function evalFormat(args: any[], env: Env, evalNode: (node: any, env: Env) => Va
   return out;
 }
 
-function sqlFunctionLookup(parts: string[], argCount: number): SqlFunctionDef | undefined {
+function inferredType(node: any, env: Env): string {
+  const [kind, n] = variant(node);
+  if (kind === "TypeCast") return normalizedType(typeNameFromTypeName(n?.typeName));
+  if (kind === "CollateClause") return inferredType(n?.arg, env);
+  if (kind === "ParamRef") return normalizedType(env.get(`$${n?.number}`)?.typeName);
+  if (kind === "ColumnRef") {
+    const fields = nameList(n?.fields).map((x) => x.toLowerCase());
+    const name = fields.length > 1 ? fields.join(".") : columnName(n);
+    return normalizedType(name ? env.get(name)?.typeName : undefined);
+  }
+  if (kind === "CoalesceExpr") return inferredType((n?.args ?? [])[0], env);
+  if (kind === "A_Const") {
+    if (n?.ival) return "int4";
+    if (n?.fval) return "numeric";
+    if (n?.boolval) return "bool";
+  }
+  return "";
+}
+
+function typeFamily(typeName: string): string {
+  const t = normalizedType(typeName);
+  if (["int2", "int4", "int8", "smallint", "integer", "bigint", "serial", "smallserial", "bigserial", "serial2", "serial4", "serial8"].includes(t)) return "integer";
+  if (["numeric", "decimal", "real", "float4", "float8", "double precision", "money"].includes(t)) return "numeric";
+  if (TEXT_TYPE.has(t)) return "text";
+  return t;
+}
+
+function compatibleType(actual: string, expected: string): boolean {
+  if (!actual || !expected) return true;
+  const a = normalizedType(actual);
+  const e = normalizedType(expected);
+  if (a === e || typeFamily(a) === typeFamily(e)) return true;
+  return typeFamily(a) === "integer" && typeFamily(e) === "numeric";
+}
+
+function argumentTypeScore(actual: string, expected: string): number {
+  if (!compatibleType(actual, expected)) return -1;
+  if (!actual || !expected) return 1;
+  if (normalizedType(actual) === normalizedType(expected)) return 3;
+  return 2;
+}
+
+function resolveOverload<T extends { params: ParamInfo[] }>(defs: T[] | undefined, args: any[], env: Env): T | undefined {
+  const sameArity = (defs ?? []).filter((def) => def.params.length === args.length);
+  if (sameArity.length === 0) return undefined;
+  const scored = sameArity.map((def) => {
+    let score = 0;
+    for (let i = 0; i < args.length; i++) {
+      const part = argumentTypeScore(inferredType(args[i], env), def.params[i]?.typeName ?? "");
+      if (part < 0) return { def, score: -1 };
+      score += part;
+    }
+    return { def, score };
+  }).filter((entry) => entry.score >= 0);
+  const best = Math.max(...scored.map((entry) => entry.score), -1);
+  const winners = scored.filter((entry) => entry.score === best);
+  return winners.length === 1 ? winners[0].def : undefined;
+}
+
+function resolveNamedFunction<T extends { q: QualifiedName; params: ParamInfo[] }>(
+  functions: Map<string, T[]>,
+  parts: string[],
+  args: any[],
+  env: Env,
+  searchPath: string[] | undefined,
+): T | undefined {
   if (parts.length === 0) return undefined;
   const name = parts[parts.length - 1];
-  const choose = (defs: SqlFunctionDef[] | undefined): SqlFunctionDef | undefined => {
-    if (!defs || defs.length === 0) return undefined;
-    return defs.find((d) => d.params.length === argCount) ?? (defs.length === 1 ? defs[0] : undefined);
-  };
-  if (parts.length >= 2) return choose(activeSqlFunctions.get(`${parts[parts.length - 2]}.${name}`));
-  const callerDef = choose(activeSqlFunctions.get(`${activeSqlCallerSchema}.${name}`));
-  if (callerDef) return callerDef;
-  const publicDef = choose(activeSqlFunctions.get(`public.${name}`));
-  if (publicDef) return publicDef;
-  const matches: SqlFunctionDef[] = [];
-  for (const [k, defs] of activeSqlFunctions) {
+  if (parts.length >= 2) return resolveOverload(functions.get(`${parts[parts.length - 2]}.${name}`), args, env);
+  const inSchema = (schema: string): T | undefined => resolveOverload(functions.get(`${schema}.${name}`), args, env);
+  if (searchPath !== undefined) {
+    for (const schema of searchPath) {
+      if (!schema || schema === "$user") continue;
+      if (functions.has(`${schema}.${name}`)) return inSchema(schema);
+    }
+    return undefined;
+  }
+  if (functions.has(`public.${name}`)) return inSchema("public");
+  const matches: T[] = [];
+  for (const [k, defs] of functions) {
     if (!k.endsWith(`.${name}`)) continue;
-    const found = choose(defs);
+    const found = resolveOverload(defs, args, env);
     if (found) matches.push(found);
   }
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+function sqlFunctionLookup(parts: string[], args: any[], env: Env): SqlFunctionDef | undefined {
+  return resolveNamedFunction(activeSqlFunctions, parts, args, env, activeSqlSearchPath);
 }
 
 /** Evaluates a simple SQL-language function body so copy-only helpers do not hide taint. */
@@ -266,8 +338,7 @@ function evalSqlFunction(def: SqlFunctionDef, args: any[], env: Env): ValueInfo 
   const fallback = capUnknown(combine(...argValues));
   const id = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
   if (evaluatingSqlFunctions.has(id)) return fallback;
-  const ast = parseExpression(def.body, true);
-  const target = ast?.targetList?.[0]?.ResTarget?.val;
+  const target = sqlFunctionTarget(def.body);
   if (!target) return fallback;
   const fnEnv: Env = new Map();
   def.params.forEach((p, index) => {
@@ -276,12 +347,12 @@ function evalSqlFunction(def: SqlFunctionDef, args: any[], env: Env): ValueInfo 
     for (const name of [p.name, `$${p.position}`]) fnEnv.set(name, { ...cloneValue(stored), typeName: p.typeName });
   });
   evaluatingSqlFunctions.add(id);
-  const previousSchema = activeSqlCallerSchema;
-  activeSqlCallerSchema = def.q.schema || "public";
+  const previousSearchPath = activeSqlSearchPath;
+  activeSqlSearchPath = def.searchPath;
   try {
     return evalNode(target, fnEnv);
   } finally {
-    activeSqlCallerSchema = previousSchema;
+    activeSqlSearchPath = previousSearchPath;
     evaluatingSqlFunctions.delete(id);
   }
 }
@@ -356,7 +427,7 @@ function evalNode(node: any, env: Env): ValueInfo {
       if (COPY_FUNCS.has(base)) return combine(...args.map((a: any) => evalNode(a, env)));
       if (args.length === 0 && (SAFE_NO_ARG_FUNCS.has(full) || SAFE_NO_ARG_FUNCS.has(base))) return SAFE;
       if (args.length > 0) {
-        const sqlFunction = sqlFunctionLookup(parts, args.length);
+        const sqlFunction = sqlFunctionLookup(parts, args, env);
         if (sqlFunction) return evalSqlFunction(sqlFunction, args, env);
         // A scalar function can transform its input but cannot make it safe merely by being unknown.
         // Its return type and implementation are not traced here, so keep the taint at medium
@@ -449,6 +520,22 @@ function parseExpression(text: string, wholeQuery = false): any | null {
     out = null;
   }
   exprCache.set(key, out);
+  return out;
+}
+
+function sqlFunctionTarget(body: string): any | null {
+  const cacheKey = `fn:${body}`;
+  if (exprCache.has(cacheKey)) return exprCache.get(cacheKey);
+  let out: any | null = null;
+  try {
+    const parsed = parseSync(body);
+    const statements = parsed.stmts ?? [];
+    const stmt = (statements[statements.length - 1]?.stmt as any)?.SelectStmt;
+    out = stmt?.targetList?.[0]?.ResTarget?.val ?? null;
+  } catch {
+    out = null;
+  }
+  exprCache.set(cacheKey, out);
   return out;
 }
 
@@ -834,37 +921,18 @@ function reportDynamic(ctx: Ctx, env: Env, stmt: any, queryExpr: any, execKind: 
   });
 }
 
-function helperMatches(fc: any, ctx: Ctx): Array<{ def: FunctionDef; paramIndexes: number[] }> {
+function helperMatches(fc: any, env: Env, ctx: Ctx): Array<{ def: FunctionDef; paramIndexes: number[] }> {
   if (!ctx.helperRegistry) return [];
   const parts = nameList(fc.funcname).map((x) => x.toLowerCase());
-  if (parts.length === 0) return [];
-  const name = parts[parts.length - 1];
-  const out: Array<{ def: FunctionDef; paramIndexes: number[] }> = [];
-  const add = (schema?: string): void => {
-    const candidates = ctx.helperRegistry?.get(`${schema}.${name}`) ?? [];
-    for (const def of candidates) {
-      if (def.dangerousParams.size > 0) out.push({ def, paramIndexes: [...def.dangerousParams] });
-    }
-  };
-  if (parts.length >= 2) add(parts[parts.length - 2]);
-  else {
-    add(ctx.def.q.schema);
-    if (ctx.def.q.schema !== "public") add("public");
-    if (out.length === 0) {
-      for (const [k, defs] of ctx.helperRegistry) {
-        if (!k.endsWith(`.${name}`)) continue;
-        for (const def of defs) if (def.dangerousParams.size > 0) out.push({ def, paramIndexes: [...def.dangerousParams] });
-      }
-    }
-  }
-  return out;
+  const def = resolveNamedFunction(ctx.helperRegistry, parts, fc.args ?? [], env, ctx.def.searchPath);
+  return def && def.dangerousParams.size > 0 ? [{ def, paramIndexes: [...def.dangerousParams] }] : [];
 }
 
 function scanHelpersInAst(ast: any, env: Env, ctx: Ctx, lineno: number): void {
   if (!ast || !ctx.helperRegistry) return;
   walk(ast, (k, v) => {
     if (k !== "FuncCall") return undefined;
-    for (const match of helperMatches(v, ctx)) {
+    for (const match of helperMatches(v, env, ctx)) {
       let combined = SAFE;
       const usedIndexes: number[] = [];
       const highSources = new Set<string>();
@@ -1207,8 +1275,8 @@ function analyzeOne(def: FunctionDef, helperRegistry?: Map<string, FunctionDef[]
   const findings: RawFinding[] = [];
   const action = def.pl?.action?.PLpgSQL_stmt_block;
   const ctx: Ctx = { def, findings, helperRegistry, helperReports: new Set<string>(), blockStack: action ? [action] : [] };
-  const previousSchema = activeSqlCallerSchema;
-  activeSqlCallerSchema = def.q.schema || "public";
+  const previousSearchPath = activeSqlSearchPath;
+  activeSqlSearchPath = def.searchPath;
   try {
     const env = buildEnv(def);
     for (const d of def.datums) {
@@ -1217,8 +1285,16 @@ function analyzeOne(def: FunctionDef, helperRegistry?: Map<string, FunctionDef[]
     if (action) processList(action.body ?? [], env, ctx);
     return findings;
   } finally {
-    activeSqlCallerSchema = previousSchema;
+    activeSqlSearchPath = previousSearchPath;
   }
+}
+
+function configuredSearchPath(node: any, kind: "function" | "do"): string[] | undefined {
+  const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
+  const setting = options.find((o) => o.name === "set" && o.arg?.VariableSetStmt?.name === "search_path")?.arg?.VariableSetStmt;
+  if (!setting) return undefined;
+  if (setting.kind === "VAR_RESET") return [];
+  return (setting.args ?? []).map((arg: any) => (constString(arg) ?? "").toLowerCase());
 }
 
 function languageOf(node: any, kind: "function" | "do"): string {
@@ -1229,12 +1305,15 @@ function languageOf(node: any, kind: "function" | "do"): string {
 
 function makeSqlFunctionDef(candidate: DynamicCandidate): SqlFunctionDef | undefined {
   if (candidate.kind !== "function" || languageOf(candidate.node, candidate.kind) !== "sql") return undefined;
-  const body = functionBody(candidate.node, candidate.kind).trim();
+  let body = functionBody(candidate.node, candidate.kind).trim();
+  const returnBody = body.match(/^return\b([\s\S]*)$/i);
+  if (returnBody) body = `select ${returnBody[1].trim().replace(/;\s*$/, "")}`;
   if (!/^select\b/i.test(body)) return undefined;
   return {
     q: listToName(nameList(candidate.node.funcname)),
     params: inputParams(candidate.node),
     body,
+    searchPath: configuredSearchPath(candidate.node, candidate.kind),
   };
 }
 
@@ -1261,6 +1340,7 @@ function makeDef(candidate: DynamicCandidate, options: DynamicSqlOptions): Funct
     dangerousParams: new Set(),
     dangerousParamSeverity: new Map(),
     paramUseKinds: new Map(),
+    searchPath: configuredSearchPath(candidate.node, candidate.kind),
   };
 }
 
@@ -1287,7 +1367,7 @@ function analyzeDynamicSqlWithRegistry(candidates: DynamicCandidate[], options: 
 
   const registry = new Map<string, FunctionDef[]>();
   for (const def of defs) {
-    if (def.kind !== "function" || def.dangerousParams.size === 0) continue;
+    if (def.kind !== "function") continue;
     const k = key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() });
     registry.set(k, [...(registry.get(k) ?? []), def]);
   }
@@ -1306,10 +1386,13 @@ function analyzeDynamicSqlWithRegistry(candidates: DynamicCandidate[], options: 
 export function analyzeDynamicSql(candidates: DynamicCandidate[], options: DynamicSqlOptions): RawFinding[] {
   const latestSqlFunctions = new Map<string, SqlFunctionDef>();
   for (const candidate of candidates) {
+    if (candidate.kind !== "function" || languageOf(candidate.node, candidate.kind) !== "sql") continue;
+    const q = listToName(nameList(candidate.node.funcname));
+    const params = inputParams(candidate.node);
+    const signature = `${key(q)}(${params.map((p) => p.signatureType).join(",")})`;
     const def = makeSqlFunctionDef(candidate);
-    if (!def) continue;
-    const signature = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
-    latestSqlFunctions.set(signature, def);
+    if (def) latestSqlFunctions.set(signature, def);
+    else latestSqlFunctions.delete(signature);
   }
   const sqlFunctions = new Map<string, SqlFunctionDef[]>();
   for (const def of latestSqlFunctions.values()) {

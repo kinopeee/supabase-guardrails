@@ -997,6 +997,189 @@ $$;
     expect(findings.find((f) => f.file.endsWith("shadowed.sql"))?.severity).toBe("medium");
   });
 
+  it("matches dangerous helpers by overload argument count", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_helpers.sql",
+        content: `create or replace function public.run_sql_text(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+
+create or replace function public.run_sql_text(p_sql text, p_limit integer)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute 'select row_to_json(x) from (select 1 as id) x';
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_safe_overload_caller.sql",
+        content: `create or replace function public.safe_overload_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || p_name, 1);
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("helpers.sql"))?.severity).toBe("high");
+    expect(findings.some((f) => f.file.endsWith("safe_overload_caller.sql"))).toBe(false);
+  });
+
+  it("uses the pinned search path for SQL helper lookup", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_helpers.sql",
+        content: `create schema if not exists private;
+
+create or replace function public.clean_input(p_input text)
+returns text
+language sql
+as $$ select p_input $$;
+
+create or replace function private.clean_input(p_input text)
+returns text
+language sql
+as $$ select quote_ident(p_input) $$;
+
+create or replace function public.run_sql_text(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_search_path_caller.sql",
+        content: `create or replace function public.search_path_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = private
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || clean_input(p_name));
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("helpers.sql"))?.severity).toBe("high");
+    expect(findings.some((f) => f.file.endsWith("search_path_caller.sql"))).toBe(false);
+  });
+
+  it("uses the latest SQL helper replacement and its returned expression", () => {
+    const helper = `create or replace function public.run_sql_text(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`;
+    const caller = `create or replace function public.replaced_helper_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || public.clean_input(p_name));
+end;
+$$;
+`;
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_old_helper.sql",
+        content: `create or replace function public.clean_input(p_input text)
+returns text
+language sql
+as $$ select p_input $$;
+`,
+      },
+      { path: "supabase/migrations/20240102000000_executor.sql", content: helper },
+      { path: "supabase/migrations/20240103000000_caller.sql", content: caller },
+      {
+        path: "supabase/migrations/20240104000000_new_helper.sql",
+        content: `create or replace function public.clean_input(p_input text)
+returns text
+language sql
+as $$ return quote_ident(p_input) $$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("executor.sql"))?.severity).toBe("high");
+    expect(findings.some((f) => f.file.endsWith("caller.sql"))).toBe(false);
+  });
+
+  it("traces the final statement of a multi-statement SQL helper", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_helpers.sql",
+        content: `create or replace function public.clean_input(p_input text)
+returns text
+language sql
+as $$
+select regexp_replace(p_input, 'x', '', 'g');
+select quote_ident(p_input)
+$$;
+
+create or replace function public.run_sql_text(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_multi_statement_caller.sql",
+        content: `create or replace function public.multi_statement_caller(p_name text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query select * from public.run_sql_text('select 1 where 1 = ' || public.clean_input(p_name));
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.find((f) => f.file.endsWith("helpers.sql"))?.severity).toBe("high");
+    expect(findings.some((f) => f.file.endsWith("multi_statement_caller.sql"))).toBe(false);
+  });
+
   it("matches fix examples to the parameter position", () => {
     const analyzeFragment = (template: string) => analyze([
       {

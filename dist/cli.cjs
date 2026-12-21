@@ -4053,7 +4053,7 @@ var SAFE_NO_ARG_FUNCS = /* @__PURE__ */ new Set([
   "uuid_generate_v4"
 ]);
 var activeSqlFunctions = /* @__PURE__ */ new Map();
-var activeSqlCallerSchema = "public";
+var activeSqlSearchPath;
 var evaluatingSqlFunctions = /* @__PURE__ */ new Set();
 function cloneValue(v) {
   return { risk: v.risk, sources: new Set(v.sources) };
@@ -4091,6 +4091,11 @@ function variant(node) {
   if (!node || typeof node !== "object") return ["", void 0];
   const k = Object.keys(node)[0] ?? "";
   return [k, node[k]];
+}
+function constString(node) {
+  const [k, v] = variant(node);
+  if (k === "A_Const" && v?.sval) return v.sval.sval ?? "";
+  return void 0;
 }
 function constSqlString(node) {
   if (!node || typeof node !== "object") return void 0;
@@ -4170,33 +4175,90 @@ function evalFormat(args, env, evalNode2) {
   }
   return out;
 }
-function sqlFunctionLookup(parts, argCount) {
+function inferredType(node, env) {
+  const [kind, n] = variant(node);
+  if (kind === "TypeCast") return normalizedType(typeNameFromTypeName(n?.typeName));
+  if (kind === "CollateClause") return inferredType(n?.arg, env);
+  if (kind === "ParamRef") return normalizedType(env.get(`$${n?.number}`)?.typeName);
+  if (kind === "ColumnRef") {
+    const fields = nameList(n?.fields).map((x) => x.toLowerCase());
+    const name = fields.length > 1 ? fields.join(".") : columnName(n);
+    return normalizedType(name ? env.get(name)?.typeName : void 0);
+  }
+  if (kind === "CoalesceExpr") return inferredType((n?.args ?? [])[0], env);
+  if (kind === "A_Const") {
+    if (n?.ival) return "int4";
+    if (n?.fval) return "numeric";
+    if (n?.boolval) return "bool";
+  }
+  return "";
+}
+function typeFamily(typeName) {
+  const t = normalizedType(typeName);
+  if (["int2", "int4", "int8", "smallint", "integer", "bigint", "serial", "smallserial", "bigserial", "serial2", "serial4", "serial8"].includes(t)) return "integer";
+  if (["numeric", "decimal", "real", "float4", "float8", "double precision", "money"].includes(t)) return "numeric";
+  if (TEXT_TYPE.has(t)) return "text";
+  return t;
+}
+function compatibleType(actual, expected) {
+  if (!actual || !expected) return true;
+  const a = normalizedType(actual);
+  const e = normalizedType(expected);
+  if (a === e || typeFamily(a) === typeFamily(e)) return true;
+  return typeFamily(a) === "integer" && typeFamily(e) === "numeric";
+}
+function argumentTypeScore(actual, expected) {
+  if (!compatibleType(actual, expected)) return -1;
+  if (!actual || !expected) return 1;
+  if (normalizedType(actual) === normalizedType(expected)) return 3;
+  return 2;
+}
+function resolveOverload(defs, args, env) {
+  const sameArity = (defs ?? []).filter((def) => def.params.length === args.length);
+  if (sameArity.length === 0) return void 0;
+  const scored = sameArity.map((def) => {
+    let score = 0;
+    for (let i = 0; i < args.length; i++) {
+      const part = argumentTypeScore(inferredType(args[i], env), def.params[i]?.typeName ?? "");
+      if (part < 0) return { def, score: -1 };
+      score += part;
+    }
+    return { def, score };
+  }).filter((entry) => entry.score >= 0);
+  const best = Math.max(...scored.map((entry) => entry.score), -1);
+  const winners = scored.filter((entry) => entry.score === best);
+  return winners.length === 1 ? winners[0].def : void 0;
+}
+function resolveNamedFunction(functions, parts, args, env, searchPath) {
   if (parts.length === 0) return void 0;
   const name = parts[parts.length - 1];
-  const choose = (defs) => {
-    if (!defs || defs.length === 0) return void 0;
-    return defs.find((d) => d.params.length === argCount) ?? (defs.length === 1 ? defs[0] : void 0);
-  };
-  if (parts.length >= 2) return choose(activeSqlFunctions.get(`${parts[parts.length - 2]}.${name}`));
-  const callerDef = choose(activeSqlFunctions.get(`${activeSqlCallerSchema}.${name}`));
-  if (callerDef) return callerDef;
-  const publicDef = choose(activeSqlFunctions.get(`public.${name}`));
-  if (publicDef) return publicDef;
+  if (parts.length >= 2) return resolveOverload(functions.get(`${parts[parts.length - 2]}.${name}`), args, env);
+  const inSchema = (schema) => resolveOverload(functions.get(`${schema}.${name}`), args, env);
+  if (searchPath !== void 0) {
+    for (const schema of searchPath) {
+      if (!schema || schema === "$user") continue;
+      if (functions.has(`${schema}.${name}`)) return inSchema(schema);
+    }
+    return void 0;
+  }
+  if (functions.has(`public.${name}`)) return inSchema("public");
   const matches = [];
-  for (const [k, defs] of activeSqlFunctions) {
+  for (const [k, defs] of functions) {
     if (!k.endsWith(`.${name}`)) continue;
-    const found = choose(defs);
+    const found = resolveOverload(defs, args, env);
     if (found) matches.push(found);
   }
   return matches.length === 1 ? matches[0] : void 0;
+}
+function sqlFunctionLookup(parts, args, env) {
+  return resolveNamedFunction(activeSqlFunctions, parts, args, env, activeSqlSearchPath);
 }
 function evalSqlFunction(def, args, env) {
   const argValues = args.map((a) => evalNode(a, env));
   const fallback = capUnknown(combine(...argValues));
   const id = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
   if (evaluatingSqlFunctions.has(id)) return fallback;
-  const ast = parseExpression(def.body, true);
-  const target = ast?.targetList?.[0]?.ResTarget?.val;
+  const target = sqlFunctionTarget(def.body);
   if (!target) return fallback;
   const fnEnv = /* @__PURE__ */ new Map();
   def.params.forEach((p, index) => {
@@ -4205,12 +4267,12 @@ function evalSqlFunction(def, args, env) {
     for (const name of [p.name, `$${p.position}`]) fnEnv.set(name, { ...cloneValue(stored), typeName: p.typeName });
   });
   evaluatingSqlFunctions.add(id);
-  const previousSchema = activeSqlCallerSchema;
-  activeSqlCallerSchema = def.q.schema || "public";
+  const previousSearchPath = activeSqlSearchPath;
+  activeSqlSearchPath = def.searchPath;
   try {
     return evalNode(target, fnEnv);
   } finally {
-    activeSqlCallerSchema = previousSchema;
+    activeSqlSearchPath = previousSearchPath;
     evaluatingSqlFunctions.delete(id);
   }
 }
@@ -4277,7 +4339,7 @@ function evalNode(node, env) {
       if (COPY_FUNCS.has(base)) return combine(...args.map((a) => evalNode(a, env)));
       if (args.length === 0 && (SAFE_NO_ARG_FUNCS.has(full) || SAFE_NO_ARG_FUNCS.has(base))) return SAFE;
       if (args.length > 0) {
-        const sqlFunction = sqlFunctionLookup(parts, args.length);
+        const sqlFunction = sqlFunctionLookup(parts, args, env);
         if (sqlFunction) return evalSqlFunction(sqlFunction, args, env);
         return capUnknown(combine(...args.map((a) => evalNode(a, env))));
       }
@@ -4360,6 +4422,21 @@ function parseExpression(text, wholeQuery = false) {
     out = null;
   }
   exprCache.set(key2, out);
+  return out;
+}
+function sqlFunctionTarget(body) {
+  const cacheKey = `fn:${body}`;
+  if (exprCache.has(cacheKey)) return exprCache.get(cacheKey);
+  let out = null;
+  try {
+    const parsed = (0, import_libpg_query.parseSync)(body);
+    const statements = parsed.stmts ?? [];
+    const stmt = statements[statements.length - 1]?.stmt?.SelectStmt;
+    out = stmt?.targetList?.[0]?.ResTarget?.val ?? null;
+  } catch {
+    out = null;
+  }
+  exprCache.set(cacheKey, out);
   return out;
 }
 function evalPlExpr(expr, env) {
@@ -4703,36 +4780,17 @@ function reportDynamic(ctx, env, stmt, queryExpr, execKind) {
     fix: fixText(params, ctx.def)
   });
 }
-function helperMatches(fc, ctx) {
+function helperMatches(fc, env, ctx) {
   if (!ctx.helperRegistry) return [];
   const parts = nameList(fc.funcname).map((x) => x.toLowerCase());
-  if (parts.length === 0) return [];
-  const name = parts[parts.length - 1];
-  const out = [];
-  const add = (schema) => {
-    const candidates = ctx.helperRegistry?.get(`${schema}.${name}`) ?? [];
-    for (const def of candidates) {
-      if (def.dangerousParams.size > 0) out.push({ def, paramIndexes: [...def.dangerousParams] });
-    }
-  };
-  if (parts.length >= 2) add(parts[parts.length - 2]);
-  else {
-    add(ctx.def.q.schema);
-    if (ctx.def.q.schema !== "public") add("public");
-    if (out.length === 0) {
-      for (const [k, defs] of ctx.helperRegistry) {
-        if (!k.endsWith(`.${name}`)) continue;
-        for (const def of defs) if (def.dangerousParams.size > 0) out.push({ def, paramIndexes: [...def.dangerousParams] });
-      }
-    }
-  }
-  return out;
+  const def = resolveNamedFunction(ctx.helperRegistry, parts, fc.args ?? [], env, ctx.def.searchPath);
+  return def && def.dangerousParams.size > 0 ? [{ def, paramIndexes: [...def.dangerousParams] }] : [];
 }
 function scanHelpersInAst(ast, env, ctx, lineno) {
   if (!ast || !ctx.helperRegistry) return;
   walk(ast, (k, v) => {
     if (k !== "FuncCall") return void 0;
-    for (const match of helperMatches(v, ctx)) {
+    for (const match of helperMatches(v, env, ctx)) {
       let combined = SAFE;
       const usedIndexes = [];
       const highSources = /* @__PURE__ */ new Set();
@@ -5048,8 +5106,8 @@ function analyzeOne(def, helperRegistry) {
   const findings = [];
   const action = def.pl?.action?.PLpgSQL_stmt_block;
   const ctx = { def, findings, helperRegistry, helperReports: /* @__PURE__ */ new Set(), blockStack: action ? [action] : [] };
-  const previousSchema = activeSqlCallerSchema;
-  activeSqlCallerSchema = def.q.schema || "public";
+  const previousSearchPath = activeSqlSearchPath;
+  activeSqlSearchPath = def.searchPath;
   try {
     const env = buildEnv(def);
     for (const d of def.datums) {
@@ -5058,8 +5116,15 @@ function analyzeOne(def, helperRegistry) {
     if (action) processList(action.body ?? [], env, ctx);
     return findings;
   } finally {
-    activeSqlCallerSchema = previousSchema;
+    activeSqlSearchPath = previousSearchPath;
   }
+}
+function configuredSearchPath(node, kind) {
+  const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
+  const setting = options.find((o) => o.name === "set" && o.arg?.VariableSetStmt?.name === "search_path")?.arg?.VariableSetStmt;
+  if (!setting) return void 0;
+  if (setting.kind === "VAR_RESET") return [];
+  return (setting.args ?? []).map((arg) => (constString(arg) ?? "").toLowerCase());
 }
 function languageOf(node, kind) {
   const options = kind === "function" ? defElems(node?.options) : defElems(node?.args);
@@ -5068,12 +5133,15 @@ function languageOf(node, kind) {
 }
 function makeSqlFunctionDef(candidate) {
   if (candidate.kind !== "function" || languageOf(candidate.node, candidate.kind) !== "sql") return void 0;
-  const body = functionBody(candidate.node, candidate.kind).trim();
+  let body = functionBody(candidate.node, candidate.kind).trim();
+  const returnBody = body.match(/^return\b([\s\S]*)$/i);
+  if (returnBody) body = `select ${returnBody[1].trim().replace(/;\s*$/, "")}`;
   if (!/^select\b/i.test(body)) return void 0;
   return {
     q: listToName(nameList(candidate.node.funcname)),
     params: inputParams(candidate.node),
-    body
+    body,
+    searchPath: configuredSearchPath(candidate.node, candidate.kind)
   };
 }
 function makeDef(candidate, options) {
@@ -5098,7 +5166,8 @@ function makeDef(candidate, options) {
     exposed: options.supabase && options.exposedSchemas.includes(q.schema),
     dangerousParams: /* @__PURE__ */ new Set(),
     dangerousParamSeverity: /* @__PURE__ */ new Map(),
-    paramUseKinds: /* @__PURE__ */ new Map()
+    paramUseKinds: /* @__PURE__ */ new Map(),
+    searchPath: configuredSearchPath(candidate.node, candidate.kind)
   };
 }
 function analyzeDynamicSqlWithRegistry(candidates, options) {
@@ -5118,7 +5187,7 @@ function analyzeDynamicSqlWithRegistry(candidates, options) {
   for (const def of defs) findings.push(...analyzeOne(def));
   const registry = /* @__PURE__ */ new Map();
   for (const def of defs) {
-    if (def.kind !== "function" || def.dangerousParams.size === 0) continue;
+    if (def.kind !== "function") continue;
     const k = key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() });
     registry.set(k, [...registry.get(k) ?? [], def]);
   }
@@ -5136,10 +5205,13 @@ function analyzeDynamicSqlWithRegistry(candidates, options) {
 function analyzeDynamicSql(candidates, options) {
   const latestSqlFunctions = /* @__PURE__ */ new Map();
   for (const candidate of candidates) {
+    if (candidate.kind !== "function" || languageOf(candidate.node, candidate.kind) !== "sql") continue;
+    const q = listToName(nameList(candidate.node.funcname));
+    const params = inputParams(candidate.node);
+    const signature = `${key(q)}(${params.map((p) => p.signatureType).join(",")})`;
     const def = makeSqlFunctionDef(candidate);
-    if (!def) continue;
-    const signature = `${key(def.q)}(${def.params.map((p) => p.signatureType).join(",")})`;
-    latestSqlFunctions.set(signature, def);
+    if (def) latestSqlFunctions.set(signature, def);
+    else latestSqlFunctions.delete(signature);
   }
   const sqlFunctions = /* @__PURE__ */ new Map();
   for (const def of latestSqlFunctions.values()) {
