@@ -106,6 +106,17 @@ function vendorRuntime(cwd: string): "created" | "updated" | "unchanged" {
   return changed ? "updated" : "unchanged";
 }
 
+function removeVendoredRuntime(cwd: string): boolean {
+  let removed = false;
+  for (const name of ["cli.cjs", "libpg-query.wasm"]) {
+    const file = path.join(cwd, ".supabase-guardrails", name);
+    if (!fs.existsSync(file)) continue;
+    fs.rmSync(file, { force: true });
+    removed = true;
+  }
+  return removed;
+}
+
 function gitignoreIgnoresVendor(cwd: string): boolean {
   const file = path.join(cwd, ".gitignore");
   if (!fs.existsSync(file)) return false;
@@ -120,15 +131,15 @@ function isOursCommand(command: unknown): boolean {
   return String(command ?? "").includes("supabase-guardrails");
 }
 
-/** Replace launchers written by older releases, keeping the hook arguments (for example --log). */
+/** Replace launchers written by older releases, keeping custom shell steps and hook arguments. */
 function upgradeLegacyLauncher(command: string, launcher: string): string {
   const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
   if (hookAt < 0) return command;
   const prefix = command.slice(0, hookAt);
-  const legacyNodeModules = /node\s+.*node_modules\/supabase-guardrails\/dist\/cli\.cjs/.test(prefix);
-  const legacyNpx = /npx\s+.*supabase-guardrails/.test(prefix);
-  if (!legacyNodeModules && !legacyNpx) return command;
-  return `${launcher} ${command.slice(hookAt)}`;
+  const legacy = /(^|[\s;&|])((?:node\s+\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)|(?:npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*))\s*$/.exec(prefix);
+  if (!legacy) return command;
+  const launchAt = legacy.index + legacy[1].length;
+  return `${prefix.slice(0, launchAt)}${launcher} ${command.slice(hookAt)}`;
 }
 
 function mergeCursorHooks(file: string, launcher: string): boolean {
@@ -232,6 +243,8 @@ export function runInit(cwd: string, flags: Record<string, string | boolean>): n
     if (vendor) {
       const state = vendorRuntime(cwd);
       if (state !== "unchanged") done.push(`.supabase-guardrails/cli.cjs and libpg-query.wasm (${state})`);
+    } else if (flags["no-vendor"] === true && removeVendoredRuntime(cwd)) {
+      done.push(".supabase-guardrails/cli.cjs and libpg-query.wasm (removed for --no-vendor)");
     }
   }
 
