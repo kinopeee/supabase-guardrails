@@ -43,11 +43,24 @@ After the denial, the agent copied the message to `report.md` and stopped, as th
 
 We did not test whether Codex asks for review again after the hook changes.
 
+### Live Supabase MCP calls
+
+We connected Codex CLI to the hosted Supabase MCP server for one empty test project. The hook from version 0.3.0 was already trusted. A person ran the session. We sent one prompt with two calls.
+
+| Call | SQL | Result |
+| --- | --- | --- |
+| `apply_migration` | Create a public table without RLS | Blocked by `rls_disabled_in_public` |
+| `execute_sql` | Create a table and enable RLS | Allowed. The call succeeded |
+
+The second call shows that the connection and permissions worked, so they did not cause the first result. The table list in the Supabase dashboard showed only the second table. The agent did not retry the blocked call, as the prompt told it to.
+
+We did not send a table without RLS through a live `execute_sql` call in Codex.
+
 ### Replayed inputs and limits
 
 We replayed Bash commands containing `apply_patch` heredocs. We did not run this form in a live Codex session. The Codex 0.179.0 source shows that a standalone heredoc can trigger a second check as `apply_patch` after Bash allows it. A compound command such as `echo ready && apply_patch` may get only the Bash check.
 
-We sent sample `mcp__example__execute_sql` and `mcp__demo__apply_migration` calls directly to the hook. Both were denied. Automated tests also cover multi-file patches, edits with multiple hunks and a patch that cannot be rebuilt. We did not connect to Supabase, use a live MCP server or test cloud orchestration.
+We sent sample `mcp__example__execute_sql` and `mcp__demo__apply_migration` calls directly to the hook. Both were denied. Automated tests also cover multi-file patches, edits with multiple hunks and a patch that cannot be rebuilt. We did not test cloud orchestration.
 
 ## 1. Live Cursor agent session (blocked, then fixed)
 
