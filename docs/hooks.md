@@ -1,6 +1,8 @@
 # Agent hooks
 
-The hooks run `supabase-guardrails hook cursor|claude`. That command reads the hook JSON on stdin and checks what the agent is about to write or run. It answers in the format each agent expects. The rules and messages are the same as `check`.
+Project hooks run a small launcher at `.supabase-guardrails/hook.cjs`. It starts the vendored checker in `.supabase-guardrails/` with Node, or the copy in `node_modules` when the project uses `--no-vendor`. The checker reads the hook JSON on stdin and checks what the agent is about to write or run. It answers in the format each agent expects. The rules and messages are the same as `check`.
+
+Commit `.supabase-guardrails/`. Cloud agents often clone the repository without running `npm install`, so the hook files and the vendored checker must both be in git.
 
 ## What is checked
 
@@ -127,11 +129,12 @@ Cursor's hook output has two message fields, `user_message` and `agent_message`.
 
 ## Speed and failure behavior
 
-- A hook call takes about 150 ms including Node startup. The check itself runs in 13 ms at p50 (see [verification](verification.md)).
-  - Installing the package locally (`npm i -D supabase-guardrails`) and re-running `init` makes hooks call `node node_modules/...` directly, which skips the `npx` lookup.
+- A hook call takes about 150 ms including Node startup. The check itself runs in 13 ms at p50 (see [verification](verification.md)). The default vendored launcher does not use `npx`, so there is no package lookup and no install step after cloning.
 - **Fails open.** If the checker crashes or receives input it does not understand, it allows the action and logs the error.
   - Cursor gets `{"permission":"allow"}`. Claude Code gets an informational `systemMessage`.
   - SQL that cannot be parsed is reported as low and does not block.
+- **Missing checker.** If the launcher cannot find `cli.cjs` and `libpg-query.wasm`, it returns a message that says supabase-guardrails is not running, why, and how to fix it. Cursor receives it in `user_message` and `agent_message`. Claude Code explicitly allows only `Write`, `Edit` and `MultiEdit`; for Bash or MCP calls it emits `systemMessage` without approving the call, so Claude Code's normal confirmation still applies.
+- **Check the installation.** Run `npx supabase-guardrails doctor`, or `node .supabase-guardrails/cli.cjs doctor` in a clone. It checks the hook settings, git tracking, the vendored files in a fresh-clone state, and the Node.js version. `init` runs the same check once.
 - **Deduplication.** Cursor also runs Claude Code hooks from `.claude/settings.json`, so one tool call can reach the checker twice. The first call for a `tool_use_id` does the work and the other returns immediately.
   - `beforeShellExecution` is deduplicated separately, because it is the only Cursor event that can ask the user for confirmation.
   - Lock files live in `$SUPABASE_GUARDRAILS_STATE_DIR`, which defaults to `<tmp>/supabase-guardrails-hooks-<uid>` (private to your user), and expire after two minutes.
