@@ -136,6 +136,29 @@ function constString(node: any): string | undefined {
   return undefined;
 }
 
+/** Constant-folds fixed SQL text built from literals, concatenation and concat(). */
+function constSqlString(node: any): string | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  const [kind, n] = variant(node);
+  if (kind === "A_Const") return n?.sval ? (n.sval.sval ?? "") : undefined;
+  if (kind === "TypeCast" || kind === "CollateClause") return constSqlString(n?.arg);
+  if (kind === "A_Expr") {
+    const op = nameList(n.name).join(".").toLowerCase();
+    if (op !== "||" && !op.endsWith(".||")) return undefined;
+    const left = constSqlString(n.lexpr);
+    const right = constSqlString(n.rexpr);
+    return left !== undefined && right !== undefined ? left + right : undefined;
+  }
+  if (kind === "FuncCall") {
+    const base = (nameList(n.funcname).map((x) => x.toLowerCase()).pop() ?? "");
+    if (base !== "concat" && base !== "concat_ws") return undefined;
+    const parts = (n.args ?? []).map((a: any) => constSqlString(a));
+    if (parts.some((x: string | undefined) => x === undefined)) return undefined;
+    return base === "concat" ? parts.join("") : parts.slice(1).join(parts[0] ?? "");
+  }
+  return undefined;
+}
+
 function columnName(node: any): string | undefined {
   const fields = node?.fields ?? [];
   const last = fields[fields.length - 1];
@@ -156,7 +179,7 @@ function lookupVar(name: string | undefined, env: Env): ValueInfo {
 }
 
 function evalFormat(args: any[], env: Env, evalNode: (node: any, env: Env) => ValueInfo): ValueInfo {
-  const fmt = constString(args[0]);
+  const fmt = constSqlString(args[0]);
   if (fmt === undefined) return combine(...args.map((a) => evalNode(a, env)), UNKNOWN);
   let out = SAFE;
   let next = 1;
@@ -290,9 +313,55 @@ function evalNode(node: any, env: Env): ValueInfo {
 
 const exprCache = new Map<string, any | null>();
 
+/** Splits a PL/pgSQL assignment at its first operator outside strings and comments. */
+function splitAssignment(text: string): [string, string] | undefined {
+  let single = false;
+  let double = false;
+  let lineComment = false;
+  let blockDepth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (lineComment) {
+      if (c === "\n") lineComment = false;
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (c === "/" && n === "*") {
+        blockDepth++;
+        i++;
+      } else if (c === "*" && n === "/") {
+        blockDepth--;
+        i++;
+      }
+      continue;
+    }
+    if (single) {
+      if (c === "'" && n === "'") i++;
+      else if (c === "'") single = false;
+      continue;
+    }
+    if (double) {
+      if (c === '"' && n === '"') i++;
+      else if (c === '"') double = false;
+      continue;
+    }
+    if (c === "-" && n === "-") {
+      lineComment = true;
+      i++;
+    } else if (c === "/" && n === "*") {
+      blockDepth = 1;
+      i++;
+    } else if (c === "'") single = true;
+    else if (c === '"') double = true;
+    else if (c === ":" && n === "=") return [text.slice(0, i), text.slice(i + 2)];
+    else if (c === "=") return [text.slice(0, i), text.slice(i + 1)];
+  }
+  return undefined;
+}
+
 function stripAssignment(text: string): string {
-  const i = text.indexOf(":=");
-  return i >= 0 ? text.slice(i + 2).trim() : text.trim();
+  return splitAssignment(text)?.[1].trim() ?? text.trim();
 }
 
 function parseExpression(text: string, wholeQuery = false): any | null {
@@ -331,9 +400,53 @@ function statementKind(obj: any): [string, any] {
 
 function targetName(stmt: any, exprText: string, datums: FunctionDef["datums"]): string | undefined {
   if (typeof stmt.varno === "number" && datums[stmt.varno]?.refname) return datums[stmt.varno].refname.toLowerCase();
-  const lhs = exprText.slice(0, exprText.indexOf(":=")).trim();
+  const lhs = splitAssignment(exprText)?.[0].trim() ?? "";
   const simple = lhs.match(/^(?:"([^"]+)"|([a-zA-Z_][\w$]*))/);
   return (simple?.[1] ?? simple?.[2])?.toLowerCase();
+}
+
+function paramFor(def: FunctionDef, name: string): ParamInfo | undefined {
+  return def.params.find((p) => p.name === name || `$${p.position}` === name);
+}
+
+/** Assigns one logical PL/pgSQL variable and keeps a parameter's named and positional aliases together. */
+function setVariable(env: Env, def: FunctionDef, name: string, value: ValueInfo): string[] {
+  const key = name.toLowerCase();
+  const param = paramFor(def, key);
+  const names = param ? [param.name, `$${param.position}`] : [key];
+  const typeName = env.get(key)?.typeName ?? def.datums.find((d) => names.includes(d.refname))?.typeName ?? "";
+  const stored = { ...(isSafeType(typeName) ? SAFE : value), typeName };
+  for (const n of names) env.set(n, { ...cloneValue(stored), typeName });
+  return names;
+}
+
+function targetRefNames(target: any, datums: FunctionDef["datums"]): string[] {
+  const row = target?.PLpgSQL_row ?? target?.PLpgSQL_rec ?? target;
+  const fields = row?.fields ?? [];
+  if (fields.length > 0) {
+    return fields
+      .map((f: any) => ((typeof f.varno === "number" ? datums[f.varno]?.refname : undefined) ?? f.name ?? "").toLowerCase())
+      .filter(Boolean);
+  }
+  const name = String(row?.refname ?? "").toLowerCase();
+  return name && name !== "(unnamed row)" ? [name] : [];
+}
+
+function assignIntoTarget(target: any, inputEnv: Env, ctx: Ctx, values: ValueInfo[]): FlowResult {
+  const env = copyEnv(inputEnv);
+  const written = new Set<string>();
+  const names = targetRefNames(target, ctx.def.datums);
+  names.forEach((name, index) => {
+    for (const n of setVariable(env, ctx.def, name, values[index] ?? UNKNOWN)) written.add(n);
+  });
+  return { env, written };
+}
+
+function staticSelectValues(expr: any, env: Env): ValueInfo[] {
+  const text = expr?.PLpgSQL_expr?.query ?? expr?.query ?? "";
+  const ast = parseExpression(text, true);
+  const values = (ast?.targetList ?? []).map((t: any) => evalNode(t.ResTarget?.val, env));
+  return values.length > 0 ? values : [UNKNOWN];
 }
 
 function mergeBranches(base: Env, branches: Array<{ env: Env; written: Set<string> }>): Env {
@@ -396,7 +509,8 @@ function reportDynamic(ctx: Ctx, env: Env, stmt: any, queryExpr: any, execKind: 
   if (value.risk === "safe") return;
   const sourceNames = [...value.sources];
   const params = ctx.def.params.filter((p) => sourceNames.includes(p.name) || sourceNames.includes(`$${p.position}`));
-  const clearText = value.risk === "unsafe" && params.some((p) => p.textLike);
+  const shadowed = params.some((p) => ctx.def.datums.filter((d) => d.refname === p.name || d.refname === `$${p.position}`).length > 1);
+  const clearText = value.risk === "unsafe" && !shadowed && params.some((p) => p.textLike);
   const exposed = ctx.def.exposed;
   const severity: Severity = clearText && exposed ? "high" : "medium";
   for (const p of params) ctx.def.dangerousParams.add(p.position - 1);
@@ -508,6 +622,48 @@ function processList(stmts: any[], env: Env, ctx: Ctx): FlowResult {
   return { env: cur, written };
 }
 
+function stmtsDefinitelyReturn(stmts: any[]): boolean {
+  if (!stmts || stmts.length === 0) return false;
+  const [kind, stmt] = statementKind(stmts[stmts.length - 1]);
+  switch (kind) {
+    case "PLpgSQL_stmt_return":
+    case "PLpgSQL_stmt_return_query":
+      return true;
+    case "PLpgSQL_stmt_raise":
+      return (stmt.elog_level ?? 0) >= 21;
+    case "PLpgSQL_stmt_block":
+      return stmtsDefinitelyReturn(stmt.body ?? []);
+    case "PLpgSQL_stmt_if": {
+      if (!stmt.else_body) return false;
+      const branches = [stmt.then_body ?? [], stmt.else_body ?? []];
+      for (const e of stmt.elsif_list ?? []) {
+        const elif = e.PLpgSQL_if_elsif ?? e;
+        branches.splice(branches.length - 1, 0, elif.stmts ?? []);
+      }
+      return branches.every(stmtsDefinitelyReturn);
+    }
+    case "PLpgSQL_stmt_case": {
+      const elseBody = stmt.else_stmts ?? stmt.else_body;
+      if (!elseBody) return false;
+      const branches = (stmt.case_when_list ?? stmt.when_clauses ?? []).map((w: any) => (w.PLpgSQL_case_when ?? w.PLpgSQL_when_clause ?? w).stmts ?? []);
+      branches.push(elseBody);
+      return branches.every(stmtsDefinitelyReturn);
+    }
+    default:
+      return false;
+  }
+}
+
+function statementsThroughFirstExit(stmts: any[]): any[] {
+  const out: any[] = [];
+  for (const obj of stmts ?? []) {
+    out.push(obj);
+    const [kind, stmt] = statementKind(obj);
+    if (kind === "PLpgSQL_stmt_exit" && !stmt.cond) return out;
+  }
+  return out;
+}
+
 function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
   const [kind, stmt] = statementKind(obj);
   if (!kind.startsWith("PLpgSQL_stmt")) return { env: inputEnv, written: new Set() };
@@ -534,10 +690,7 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
       const env = copyEnv(inputEnv);
       const written = new Set<string>();
       if (target) {
-        const existing = inputEnv.get(target);
-        const typeName = existing?.typeName ?? "";
-        env.set(target, { ...(isSafeType(typeName) ? SAFE : value), typeName });
-        written.add(target);
+        for (const n of setVariable(env, ctx.def, target, value)) written.add(n);
       }
       return { env, written };
     }
@@ -546,20 +699,12 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
       reportDynamic(ctx, inputEnv, stmt, stmt.query, "EXECUTE");
       for (const p of stmt.params ?? []) scanPlExpr(p, inputEnv, ctx, lineno);
       if (!stmt.into || !stmt.target) return { env: inputEnv, written: new Set() };
-      const env = copyEnv(inputEnv);
-      const written = new Set<string>();
-      const mark = (name: string | undefined, varno?: number): void => {
-        const refname = (typeof varno === "number" ? ctx.def.datums[varno]?.refname : undefined) ?? name;
-        if (!refname) return;
-        const key = refname.toLowerCase();
-        const typeName = inputEnv.get(key)?.typeName ?? ctx.def.datums.find((d) => d.refname === key)?.typeName ?? "";
-        env.set(key, { ...(isSafeType(typeName) ? SAFE : UNKNOWN), typeName });
-        written.add(key);
-      };
-      const row = stmt.target.PLpgSQL_row ?? stmt.target.PLpgSQL_rec ?? stmt.target;
-      for (const field of row?.fields ?? []) mark(field.name, field.varno);
-      if (!row?.fields?.length) mark(row?.refname);
-      return { env, written };
+      return assignIntoTarget(stmt.target, inputEnv, ctx, [UNKNOWN]);
+    }
+    case "PLpgSQL_stmt_execsql": {
+      scanPlExpr(stmt.sqlstmt, inputEnv, ctx, lineno);
+      if (stmt.into && stmt.target) return assignIntoTarget(stmt.target, inputEnv, ctx, staticSelectValues(stmt.sqlstmt, inputEnv));
+      return { env: inputEnv, written: new Set() };
     }
     case "PLpgSQL_stmt_return_query": {
       if (stmt.dynquery) {
@@ -579,29 +724,39 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
     }
     case "PLpgSQL_stmt_if": {
       scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
-      const branches: FlowResult[] = [];
-      branches.push(processList(stmt.then_body ?? [], copyEnv(inputEnv), ctx));
+      const branches: Array<{ flow: FlowResult; returns: boolean }> = [];
+      const addBranch = (body: any[]): void => {
+        branches.push({ flow: processList(body, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyReturn(body) });
+      };
+      addBranch(stmt.then_body ?? []);
       for (const e of stmt.elsif_list ?? []) {
         const elif = e.PLpgSQL_if_elsif ?? e;
         scanPlExpr(elif.cond, inputEnv, ctx, elif.lineno ?? lineno);
-        branches.push(processList(elif.stmts ?? [], copyEnv(inputEnv), ctx));
+        addBranch(elif.stmts ?? []);
       }
-      if (stmt.else_body) branches.push(processList(stmt.else_body, copyEnv(inputEnv), ctx));
-      else branches.push({ env: copyEnv(inputEnv), written: new Set() });
-      return { env: mergeBranches(inputEnv, branches), written: new Set([...new Set(branches.flatMap((b) => [...b.written]))]) };
+      if (stmt.else_body) addBranch(stmt.else_body);
+      else branches.push({ flow: { env: copyEnv(inputEnv), written: new Set() }, returns: false });
+      const live = branches.filter((b) => !b.returns).map((b) => b.flow);
+      const written = new Set([...new Set(live.flatMap((b) => [...b.written]))]);
+      if (live.length === 0) return { env: copyEnv(inputEnv), written };
+      return { env: mergeBranches(inputEnv, live), written };
     }
     case "PLpgSQL_stmt_case": {
       scanPlExpr(stmt.t_expr, inputEnv, ctx, lineno);
-      const branches: FlowResult[] = [];
+      const branches: Array<{ flow: FlowResult; returns: boolean }> = [];
       for (const w of stmt.case_when_list ?? stmt.when_clauses ?? []) {
         const clause = w.PLpgSQL_case_when ?? w.PLpgSQL_when_clause ?? w;
         scanPlExpr(clause.expr, inputEnv, ctx, clause.lineno ?? lineno);
-        branches.push(processList(clause.stmts ?? [], copyEnv(inputEnv), ctx));
+        const body = clause.stmts ?? [];
+        branches.push({ flow: processList(body, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyReturn(body) });
       }
       const elseBody = stmt.else_stmts ?? stmt.else_body;
-      if (elseBody) branches.push(processList(elseBody, copyEnv(inputEnv), ctx));
-      else branches.push({ env: copyEnv(inputEnv), written: new Set() });
-      return { env: mergeBranches(inputEnv, branches), written: new Set([...new Set(branches.flatMap((b) => [...b.written]))]) };
+      if (elseBody) branches.push({ flow: processList(elseBody, copyEnv(inputEnv), ctx), returns: stmtsDefinitelyReturn(elseBody) });
+      else branches.push({ flow: { env: copyEnv(inputEnv), written: new Set() }, returns: false });
+      const live = branches.filter((b) => !b.returns).map((b) => b.flow);
+      const written = new Set([...new Set(live.flatMap((b) => [...b.written]))]);
+      if (live.length === 0) return { env: copyEnv(inputEnv), written };
+      return { env: mergeBranches(inputEnv, live), written };
     }
     case "PLpgSQL_stmt_loop":
     case "PLpgSQL_stmt_while":
@@ -613,19 +768,21 @@ function processStmt(obj: any, inputEnv: Env, ctx: Ctx): FlowResult {
       scanPlExpr(stmt.cond, inputEnv, ctx, lineno);
       scanPlExpr(stmt.query, inputEnv, ctx, lineno);
       scanPlExpr(stmt.expr, inputEnv, ctx, lineno);
-      const first = processList(stmt.body ?? [], copyEnv(inputEnv), ctx);
+      const body = kind === "PLpgSQL_stmt_loop" ? statementsThroughFirstExit(stmt.body ?? []) : (stmt.body ?? []);
+      const first = processList(body, copyEnv(inputEnv), ctx);
       const zeroTrip = { env: copyEnv(inputEnv), written: new Set<string>() };
-      let merged = mergeBranches(inputEnv, [first, zeroTrip]);
+      const entryPaths = kind === "PLpgSQL_stmt_loop" ? [first] : [first, zeroTrip];
+      let merged = mergeBranches(inputEnv, entryPaths);
       let written = new Set(first.written);
       if (first.written.size > 0) {
         // Values assigned near the end of one iteration are visible to statements near the start
         // of the next iteration. One extra pass reaches that fixed point for the simple loop-carried
         // assignments this checker handles; exact duplicates are removed before findings are returned.
-        const second = processList(stmt.body ?? [], copyEnv(merged), ctx);
-        merged = mergeBranches(inputEnv, [first, second, zeroTrip]);
+        const second = processList(body, copyEnv(merged), ctx);
+        merged = mergeBranches(inputEnv, kind === "PLpgSQL_stmt_loop" ? [first, second] : [first, second, zeroTrip]);
         written = new Set([...written, ...second.written]);
       }
-      // The loop may run zero times, so the incoming state always remains possible.
+      // Conditional loops may run zero times; bare LOOP always enters, but may still exit early.
       return { env: merged, written };
     }
     default: {
@@ -735,7 +892,18 @@ function makeDef(candidate: DynamicCandidate, options: DynamicSqlOptions): Funct
  * functions found in the same project and reports callers that pass tainted SQL fragments to them.
  */
 export function analyzeDynamicSql(candidates: DynamicCandidate[], options: DynamicSqlOptions): RawFinding[] {
-  const defs = candidates.map((c) => makeDef(c, options)).filter((d): d is FunctionDef => d !== undefined);
+  const parsedDefs = candidates.map((c) => makeDef(c, options)).filter((d): d is FunctionDef => d !== undefined);
+  const latestFunctions = new Map<string, FunctionDef>();
+  const doBlocks: FunctionDef[] = [];
+  for (const def of parsedDefs) {
+    if (def.kind === "do") {
+      doBlocks.push(def);
+      continue;
+    }
+    const signature = `${key({ schema: def.q.schema.toLowerCase(), name: def.q.name.toLowerCase() })}(${def.params.map((p) => normalizedType(p.typeName)).join(",")})`;
+    latestFunctions.set(signature, def);
+  }
+  const defs = [...latestFunctions.values(), ...doBlocks];
   const findings: RawFinding[] = [];
   for (const def of defs) findings.push(...analyzeOne(def));
 

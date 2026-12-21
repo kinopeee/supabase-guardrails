@@ -289,6 +289,23 @@ describe("Cursor shell hooks", () => {
     expect(JSON.parse((await runHook(cursorShell("supabase db push --dry-run"))).stdout).permission).toBe("allow");
   });
 
+  it("allows db push when a later migration replaces unsafe dynamic SQL", async () => {
+    const define = (body: string) => `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  ${body}
+end;
+$$;
+`;
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240105000000_bad_dynamic.sql"), define("return query execute 'select ' || p_input;"));
+    fs.writeFileSync(path.join(project, "supabase", "migrations", "20240106000000_fix_dynamic.sql"), define("return query execute 'select fixed';"));
+    expect(JSON.parse((await runHook(cursorShell("supabase db push"))).stdout).permission).toBe("allow");
+  });
+
   it("still blocks db push when only the local Data API is disabled", async () => {
     fs.writeFileSync(path.join(project, "supabase", "config.toml"), "[api]\nenabled = false\n");
     fs.writeFileSync(path.join(project, "supabase", "migrations", "20240105000000_bad.sql"), VULNERABLE);

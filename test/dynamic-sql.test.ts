@@ -215,6 +215,320 @@ $$;
     expect(findings.some((f) => f.file.endsWith("caller.sql") && f.severity === "medium")).toBe(true);
   });
 
+
+  it("handles replacement, assignment, aliasing, and control-flow edge cases", () => {
+    const replacement = analyze([
+      {
+        path: "supabase/migrations/20240101000000_original.sql",
+        content: `create or replace function public.fixed_later(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute p_sql;
+end;
+$$;
+`,
+      },
+      {
+        path: "supabase/migrations/20240102000000_fix.sql",
+        content: `create or replace function public.fixed_later(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute 'select 1';
+end;
+$$;
+`,
+      },
+    ]);
+    expect(replacement).toEqual([]);
+
+    const bodyCases: Array<[string, string, number, string?]> = [
+      [
+        "format-template",
+        `begin
+  return query execute format('select row_to_json(x) from ' || '%I x where x.id = %L', 'public.t', p_sql);
+end;`,
+        0,
+      ],
+      [
+        "select-into",
+        `begin
+  select 'select fixed' into p_sql;
+  execute p_sql;
+  return query execute 'select 1';
+end;`,
+        0,
+      ],
+      [
+        "equals-assignment",
+        `declare
+  v_sql text;
+begin
+  v_sql = 'select ' || p_sql;
+  execute v_sql;
+  return query execute 'select 1';
+end;`,
+        1,
+        "high",
+      ],
+      [
+        "positional-alias",
+        `begin
+  p_sql := 'select fixed';
+  execute $1;
+  return query execute 'select 1';
+end;`,
+        0,
+      ],
+      [
+        "shadowed-param",
+        `begin
+  declare p_sql text := 'select fixed';
+  begin
+    execute p_sql;
+  end;
+  return query execute 'select 1';
+end;`,
+        1,
+        "medium",
+      ],
+      [
+        "early-return",
+        `declare
+  v_sql text := 'select ' || p_sql;
+begin
+  if p_sql = 'stop' then
+    return query execute 'select 1';
+  else
+    v_sql := 'select fixed';
+  end if;
+  execute v_sql;
+  return query execute 'select 1';
+end;`,
+        0,
+      ],
+      [
+        "unconditional-loop",
+        `declare
+  v_sql text := 'select ' || p_sql;
+begin
+  loop
+    v_sql := 'select fixed';
+    exit;
+  end loop;
+  execute v_sql;
+  return query execute 'select 1';
+end;`,
+        0,
+      ],
+    ];
+    for (const [name, body, count, severity] of bodyCases) {
+      const findings = analyze([
+        {
+          path: `supabase/migrations/20240101000000_${name}.sql`,
+          content: `create or replace function public.find_notes(p_sql text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+${body}
+$$;
+`,
+        },
+      ]);
+      expect(findings, name).toHaveLength(count);
+      if (severity) expect(findings[0]?.severity, name).toBe(severity);
+    }
+  });
+
+
+  it("does not report a later replacement of an unsafe function", () => {
+    const definition = (body: string): string => `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  ${body}
+end;
+$$;
+`;
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_replace.sql",
+        content: `${definition("return query execute 'select ' || p_input;")}\n${definition("return query execute 'select fixed';")}`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("constant-folds fixed format templates and keeps %L arguments safe", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_format.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  return query execute format('select ' || '%L', p_input);
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("tracks SELECT INTO and equals assignments", () => {
+    const safe = analyze([
+      {
+        path: "supabase/migrations/20240101000000_select_into.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  select 'select fixed' into p_input;
+  execute p_input;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(safe).toEqual([]);
+
+    const equals = analyze([
+      {
+        path: "supabase/migrations/20240101000000_equals.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text;
+begin
+  v_sql = 'select ' || p_input;
+  execute v_sql;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(equals.map((f) => f.severity)).toEqual(["high"]);
+  });
+
+  it("keeps named and positional parameter aliases in sync", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_alias.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  p_input := 'select fixed';
+  execute $1;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("lowers shadowed parameter findings instead of blocking safe SQL", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_shadow.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  declare p_input text := 'select fixed';
+  begin
+    execute p_input;
+  end;
+  return query execute 'select 1';
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings.map((f) => f.severity)).toEqual(["medium"]);
+  });
+
+  it("does not merge returned branches or zero trips of unconditional loops", () => {
+    const returned = analyze([
+      {
+        path: "supabase/migrations/20240101000000_returned.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text := 'select ' || p_input;
+begin
+  if p_input = 'x' then
+    return query execute 'select 1';
+  else
+    v_sql := 'select fixed';
+  end if;
+  execute v_sql;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(returned).toEqual([]);
+
+    const loop = analyze([
+      {
+        path: "supabase/migrations/20240101000000_loop.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text := 'select ' || p_input;
+begin
+  loop
+    v_sql := 'select fixed';
+    exit;
+  end loop;
+  execute v_sql;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(loop).toEqual([]);
+  });
+
   it("matches an executor helper and caller across migration files", () => {
     const findings = analyze([
       {
