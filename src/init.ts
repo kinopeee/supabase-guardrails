@@ -131,13 +131,25 @@ function isOursCommand(command: unknown): boolean {
   return String(command ?? "").includes("supabase-guardrails");
 }
 
+function projectVendoredTarget(prefix: string): boolean {
+  const target = /^\s*node\s+(\S+)\s*$/.exec(prefix)?.[1]?.replace(/["']/g, "");
+  if (!target) return false;
+  let rootedByProjectVar = false;
+  let normalized = target.replace(/^\$\{?(?:CLAUDE_PROJECT_DIR|CURSOR_PROJECT_DIR)\}?/, () => {
+    rootedByProjectVar = true;
+    return "";
+  });
+  if (rootedByProjectVar) normalized = normalized.replace(/^\//, "");
+  return normalized === ".supabase-guardrails/cli.cjs" || normalized === "./.supabase-guardrails/cli.cjs";
+}
+
 /** Replace standalone launchers written by older releases, keeping the hook arguments. Compound shell commands are user-customized and left untouched. */
 function upgradeLegacyLauncher(command: string, launcher: string): string {
   const hookAt = command.search(/\bhook\s+(cursor|claude)\b/);
   if (hookAt < 0) return command;
   const prefix = command.slice(0, hookAt);
   const legacyNodeModules = /^\s*node\s+(?:"[^"]*node_modules\/supabase-guardrails\/dist\/cli\.cjs"|'[^']*node_modules\/supabase-guardrails\/dist\/cli\.cjs'|\S*node_modules\/supabase-guardrails\/dist\/cli\.cjs)\s*$/.test(prefix);
-  const directVendored = /^\s*node\s+(?:"[^"]*\.supabase-guardrails\/cli\.cjs"|'[^']*\.supabase-guardrails\/cli\.cjs'|\S*\.supabase-guardrails\/cli\.cjs)\s*$/.test(prefix);
+  const directVendored = projectVendoredTarget(prefix);
   const legacyNpx = /^\s*npx\s+(?:--?\S+\s+)*\S*supabase-guardrails\S*\s*$/.test(prefix);
   if (!legacyNodeModules && !directVendored && !legacyNpx) return command;
   return `${launcher} ${command.slice(hookAt)}`;

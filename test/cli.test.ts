@@ -386,6 +386,19 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(fs.existsSync(path.join(dir, ".supabase-guardrails", "cli.cjs"))).toBe(false);
   });
 
+  it("does not rewrite a hook that uses a shared vendored checker outside the project", () => {
+    const dir = copyFixture("good");
+    fs.mkdirSync(path.join(dir, ".cursor"), { recursive: true });
+    const original = "node /opt/shared/.supabase-guardrails/cli.cjs hook cursor";
+    fs.writeFileSync(
+      path.join(dir, ".cursor", "hooks.json"),
+      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: original, matcher: "Write" }] } }),
+    );
+    expect(cli(["init", "--cursor"], dir).code).toBe(0);
+    const command = JSON.parse(fs.readFileSync(path.join(dir, ".cursor", "hooks.json"), "utf8")).hooks.preToolUse[0].command;
+    expect(command).toBe(original);
+  });
+
   it("doctor reports an untracked direct node launcher", () => {
     const dir = copyFixture("good");
     fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
