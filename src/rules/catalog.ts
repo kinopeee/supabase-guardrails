@@ -115,7 +115,7 @@ export const RULES: RuleInfo[] = [
     id: "dynamic_sql_injection",
     title: "Dynamic SQL executes caller input",
     severity: "high",
-    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain.",
+    severityNote: "high when a text argument clearly reaches EXECUTE in an API-exposed schema, including through a dangerous helper in the same project; medium when the source or schema exposure is uncertain. For overloaded helpers, every matching function must execute unsafe input for a high finding. An unqualified call with SET search_path FROM CURRENT or TO DEFAULT is at most medium.",
     category: "functions",
     why: "This function runs caller-controlled text as SQL, so input can read rows the caller should not see or change data.",
     details:

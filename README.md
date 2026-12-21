@@ -17,7 +17,7 @@ In your project (any folder with `supabase/migrations`, or plain `.sql` files):
 ```bash
 npx supabase-guardrails check          # 1. see what's wrong today (no config needed)
 npx supabase-guardrails init           # 2. add hooks, rules, CI and the vendored checker
-git add -A && git commit -m "Add database guardrails"   # 3. commit .supabase-guardrails too; restart the agent
+# 3. Run the printed Next command to commit the hook files. Restart the agent.
 ```
 
 `check` needs no config: it finds `supabase/config.toml`, the exposed schemas, and which code runs in the browser on its own. `init` only adds files:

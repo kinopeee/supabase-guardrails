@@ -1214,6 +1214,28 @@ $$;
     expect(findings.find((f) => f.file.endsWith("defaulted_caller.sql"))?.severity).toBe("high");
   });
 
+  it("preserves the execution order of parameter indexes in baseline anchors", () => {
+    const findings = analyze([{
+      path: "supabase/migrations/20240101000000_reverse.sql",
+      content: `create function public.run_both(a text, b text) returns void language plpgsql as $$
+begin execute b; execute a; end $$;
+create function public.caller(p text) returns void language plpgsql as $$
+begin perform public.run_both(p, p); end $$;`,
+    }]);
+    expect(findings.find((f) => f.message.includes("public.caller"))?.anchor).toMatch(/\|helper\|public\.run_both\|1,0$/);
+  });
+
+  it("prefers an exact executor over a compatible overload earlier on the search path", () => {
+    const findings = analyze([{
+      path: "supabase/migrations/20240101000000_exact.sql",
+      content: `create function private.run_it(q varchar) returns void language sql as $$ select pg_sleep(0) $$;
+create function public.run_it(q text) returns void language plpgsql as $$ begin execute q; end $$;
+create function public.caller(p text) returns void language plpgsql set search_path = private, public as $$
+begin perform run_it(p); end $$;`,
+    }]);
+    expect(findings.find((f) => f.message.includes("public.caller"))?.severity).toBe("high");
+  });
+
   it("continues down the search path when an earlier overload does not match", () => {
     const findings = analyze([
       {

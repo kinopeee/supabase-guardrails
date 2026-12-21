@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -195,7 +195,10 @@ describe("init", () => {
     expect(cli(["init"], dir).code).toBe(0);
     const vendored = path.join(dir, ".supabase-guardrails", "cli.cjs");
     fs.writeFileSync(vendored, "old version");
-    expect(cli(["init"], dir).code).toBe(0);
+    commitAll(dir);
+    const updated = cli(["init"], dir);
+    expect(updated.code).toBe(0);
+    expect(updated.stdout).toContain('commit -m "Add database guardrails" -- .supabase-guardrails/cli.cjs');
     expect(fs.readFileSync(vendored)).toEqual(fs.readFileSync(CLI));
   });
 
@@ -265,7 +268,7 @@ create policy "read x" on public.x for select to authenticated using (true);
     expect(init.code).toBe(0);
     expect(init.stdout).not.toContain("is not tracked by git");
     expect(init.stdout.match(/Next: commit these files so hooks work in a fresh clone:/g)).toHaveLength(1);
-    expect(init.stdout).toContain('git add .claude/settings.json .cursor/hooks.json .supabase-guardrails && git commit -m "Add database guardrails"');
+    expect(init.stdout).toContain('commit -m "Add database guardrails" -- .claude/settings.json .cursor/hooks.json .supabase-guardrails/cli.cjs');
 
     const doctor = cli(["doctor"], dir);
     expect(doctor.code).toBe(1);
@@ -279,7 +282,35 @@ create policy "read x" on public.x for select to authenticated using (true);
     git(["init", "-q"], dir);
     const r = cli(["init", "--cursor", "--no-vendor", "--hook-command", "node scripts/supabase-guardrails-$(id).cjs"], dir);
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("git add .cursor/hooks.json 'scripts/supabase-guardrails-$(id).cjs'");
+    expect(r.stdout).toContain("add -- .cursor/hooks.json 'scripts/supabase-guardrails-$(id).cjs'");
+  });
+
+  it("commits only the listed files and leaves unrelated changes staged", () => {
+    const dir = copyFixture("good");
+    git(["init", "-q"], dir);
+    const launcher = "supabase-guardrails custom.cjs";
+    fs.writeFileSync(path.join(dir, launcher), "// custom launcher\n");
+    fs.writeFileSync(path.join(dir, "unrelated.txt"), "staged");
+    git(["add", "unrelated.txt"], dir);
+
+    const args = ["init", "--cursor", "--no-vendor", "--hook-command", `node "${launcher}"`];
+    expect(cli(args, dir).code).toBe(0);
+    git(["add", ".cursor/hooks.json"], dir);
+    const init = cli(args, dir);
+    expect(init.code).toBe(0);
+    const command = init.stdout.match(/^Next: .*fresh clone: (.+)$/m)?.[1];
+    expect(command).toBeDefined();
+    execFileSync("sh", ["-c", command!], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.com",
+      },
+    });
+    const names = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim().split("\n");
+    expect(names("ls-tree", "-r", "--name-only", "HEAD")).toEqual([".cursor/hooks.json", launcher]);
+    expect(names("diff", "--cached", "--name-only")).toEqual(["unrelated.txt"]);
   });
 
   it("warns when .gitignore ignores the vendored hook files", () => {

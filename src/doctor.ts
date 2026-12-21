@@ -6,6 +6,7 @@ export interface DoctorResult {
   lines: string[];
   problems: number;
   untracked: string[];
+  modified: string[];
 }
 
 interface DoctorOptions {
@@ -48,7 +49,7 @@ function inGitRepo(cwd: string): boolean {
 
 function tracked(cwd: string, rel: string): boolean {
   try {
-    execFileSync("git", ["ls-files", "--error-unmatch", "--", rel], { cwd, stdio: "pipe" });
+    execFileSync("git", ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel], { cwd, stdio: "pipe" });
     return true;
   } catch {
     return false;
@@ -130,6 +131,7 @@ function checkLauncherTarget(cwd: string, command: string): Item[] {
 export function inspectProject(cwd: string, options: DoctorOptions = {}): DoctorResult {
   const items: Item[] = [];
   const untracked: string[] = [];
+  const modified: string[] = [];
   const major = Number(process.versions.node.split(".")[0]);
   if (major >= 18) items.push({ level: "OK", message: `Node.js ${process.versions.node} satisfies the required >=18.` });
   else items.push({ level: "FAIL", message: `Node.js ${process.versions.node} is too old. Fix: use Node.js 18 or newer.` });
@@ -176,7 +178,16 @@ export function inspectProject(cwd: string, options: DoctorOptions = {}): Doctor
         if (fs.existsSync(file)) mustTrack.push(rel(cwd, file));
       }
     }
-    for (const file of [...new Set(mustTrack)]) {
+    const files = [...new Set(mustTrack)];
+    if (options.untrackedAsNext && files.length) {
+      // Include both staged settings and working-tree updates made by re-running init.
+      for (const flags of [[], ["--cached"]]) {
+        const args = ["--literal-pathspecs", "diff", ...flags, "--relative", "--no-renames", "--name-only", "-z", "--", ...files];
+        const changed = new Set(execFileSync("git", args, { cwd, encoding: "utf8" }).split("\0"));
+        modified.push(...files.filter((file) => changed.has(file)));
+      }
+    }
+    for (const file of files) {
       if (tracked(cwd, file)) items.push({ level: "OK", message: `${file} is tracked by git.` });
       else if (options.untrackedAsNext) untracked.push(file);
       else items.push({ level: "FAIL", message: `${file} is not tracked by git. Fix: git add ${file} and commit it.` });
@@ -191,11 +202,7 @@ export function inspectProject(cwd: string, options: DoctorOptions = {}): Doctor
   const problems = unique.filter((item) => item.level === "FAIL").length;
   const lines = unique.map((item) => `${item.level} ${item.message}`);
   lines.push(problems === 0 ? "doctor: no problems found." : `doctor: ${problems} problem${problems === 1 ? "" : "s"} found.`);
-  return { lines, problems, untracked: [...new Set(untracked)] };
-}
-
-function commitPaths(files: string[]): string[] {
-  return [...new Set(files.map((file) => file.startsWith(".supabase-guardrails/") ? ".supabase-guardrails" : file))].sort();
+  return { lines, problems, untracked, modified };
 }
 
 function shellQuote(file: string): string {
@@ -206,8 +213,10 @@ export function runDoctor(cwd: string, options: DoctorOptions = {}): number {
   const result = inspectProject(cwd, options);
   const summary = result.lines[result.lines.length - 1];
   for (const line of result.lines.slice(0, -1)) console.log(line);
-  if (result.untracked.length > 0) {
-    console.log(`Next: commit these files so hooks work in a fresh clone: git add ${commitPaths(result.untracked).map(shellQuote).join(" ")} && git commit -m "Add database guardrails"`);
+  const pending = new Set([...result.untracked, ...result.modified]);
+  if (pending.size > 0) {
+    const paths = [...pending].sort().map(shellQuote).join(" ");
+    console.log(`Next: commit these files so hooks work in a fresh clone: git --literal-pathspecs add -- ${paths} && git --literal-pathspecs commit -m "Add database guardrails" -- ${paths}`);
   }
   if (summary) console.log(summary);
   return result.problems === 0 ? 0 : 1;
