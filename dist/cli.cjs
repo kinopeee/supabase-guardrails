@@ -4177,9 +4177,11 @@ function evalNode(node, env) {
       return SAFE;
     case "ParamRef":
       return lookupVar(`$${n.number}`, env);
-    case "ColumnRef":
-      if ((n?.fields ?? []).length > 1) return UNKNOWN;
+    case "ColumnRef": {
+      const fields = nameList(n?.fields).map((x) => x.toLowerCase());
+      if (fields.length > 1) return lookupVar(fields.join("."), env);
       return lookupVar(columnName(n), env);
+    }
     case "TypeCast": {
       if (isSafeType(typeNameFromTypeName(n.typeName))) return SAFE;
       return evalNode(n.arg, env);
@@ -4327,7 +4329,7 @@ function statementKind(obj) {
   return variant(obj);
 }
 function targetName(stmt, exprText, datums) {
-  if (typeof stmt.varno === "number" && datums[stmt.varno]?.refname) return datums[stmt.varno].refname.toLowerCase();
+  if (datums[typeof stmt.varno === "number" ? stmt.varno : 0]?.refname) return datums[typeof stmt.varno === "number" ? stmt.varno : 0].refname.toLowerCase();
   const lhs = splitAssignment(exprText)?.[0].trim() ?? "";
   const simple = lhs.match(/^(?:"([^"]+)"|([a-zA-Z_][\w$]*))/);
   return (simple?.[1] ?? simple?.[2])?.toLowerCase();
@@ -4335,31 +4337,39 @@ function targetName(stmt, exprText, datums) {
 function paramFor(def, name) {
   return def.params.find((p) => p.name === name || `$${p.position}` === name);
 }
+function isShadowedLocalTarget(def, name, varno) {
+  const indexes = def.datums.map((d, index) => d.refname === name ? index : -1).filter((index) => index >= 0);
+  if (indexes.length <= 1) return false;
+  return typeof varno === "number" ? varno !== indexes[0] : true;
+}
 function setVariable(env, def, name, value) {
   const key2 = name.toLowerCase();
   const param = paramFor(def, key2);
-  const names = param ? [param.name, `$${param.position}`] : [key2];
-  if (param && def.datums.filter((d) => names.includes(d.refname)).length > 1) return [];
+  const names = param ? [param.name, `$${param.position}`, `${def.q.name.toLowerCase()}.${param.name}`] : [key2];
   const typeName = env.get(key2)?.typeName ?? def.datums.find((d) => names.includes(d.refname))?.typeName ?? "";
   const stored = { ...isSafeType(typeName) ? SAFE : value, typeName };
   for (const n of names) env.set(n, { ...cloneValue(stored), typeName });
   return names;
 }
-function targetRefNames(target, datums) {
+function targetRefs(target, datums) {
   const row = target?.PLpgSQL_row ?? target?.PLpgSQL_rec ?? target;
   const fields = row?.fields ?? [];
   if (fields.length > 0) {
-    return fields.map((f) => ((typeof f.varno === "number" ? datums[f.varno]?.refname : void 0) ?? f.name ?? "").toLowerCase()).filter(Boolean);
+    return fields.map((f) => ({
+      name: ((typeof f.varno === "number" ? datums[f.varno]?.refname : void 0) ?? f.name ?? "").toLowerCase(),
+      varno: typeof f.varno === "number" ? f.varno : 0
+    })).filter((f) => f.name);
   }
   const name = String(row?.refname ?? "").toLowerCase();
-  return name && name !== "(unnamed row)" ? [name] : [];
+  return name && name !== "(unnamed row)" ? [{ name, varno: typeof row?.varno === "number" ? row.varno : 0 }] : [];
 }
 function assignIntoTarget(target, inputEnv, ctx, values) {
   const env = copyEnv(inputEnv);
   const written = /* @__PURE__ */ new Set();
-  const names = targetRefNames(target, ctx.def.datums);
-  names.forEach((name, index) => {
-    for (const n of setVariable(env, ctx.def, name, values[index] ?? UNKNOWN)) written.add(n);
+  const refs = targetRefs(target, ctx.def.datums);
+  refs.forEach((ref, index) => {
+    if (isShadowedLocalTarget(ctx.def, ref.name, ref.varno)) return;
+    for (const n of setVariable(env, ctx.def, ref.name, values[index] ?? UNKNOWN)) written.add(n);
   });
   return { env, written };
 }
@@ -4535,13 +4545,15 @@ function stmtTerminalKind(obj) {
       return (stmt.elog_level ?? 0) >= 21 ? "error" : "none";
     case "PLpgSQL_stmt_block": {
       const inner = stmtsTerminalKind(stmt.body ?? []);
-      if (inner !== "error") return inner;
+      if (inner === "none" || inner === "return") return inner;
       const exceptions = stmt.exceptions?.PLpgSQL_exception_block?.exc_list ?? [];
-      if (exceptions.length === 0) return "error";
-      return exceptions.some((item) => {
-        const exception = item.PLpgSQL_exception ?? item;
-        return stmtsTerminalKind(exception.action ?? []) === "return";
-      }) ? "return" : "none";
+      if (exceptions.length === 0) return inner;
+      if (inner === "exit") return "none";
+      const kinds = exceptions.map((item) => stmtsTerminalKind((item.PLpgSQL_exception ?? item).action ?? []));
+      if (kinds.some((k) => k === "none")) return "none";
+      if (kinds.every((k) => k === "return")) return "return";
+      if (kinds.every((k) => k === "error")) return "error";
+      return "exit";
     }
     case "PLpgSQL_stmt_if": {
       if (!stmt.else_body) return "none";
@@ -4553,7 +4565,7 @@ function stmtTerminalKind(obj) {
       const kinds = branches.map(stmtsTerminalKind);
       if (kinds.every((k) => k === "return")) return "return";
       if (kinds.every((k) => k === "error")) return "error";
-      return "none";
+      return kinds.every((k) => k !== "none") ? "exit" : "none";
     }
     case "PLpgSQL_stmt_case": {
       const elseBody = stmt.else_stmts ?? stmt.else_body;
@@ -4563,7 +4575,7 @@ function stmtTerminalKind(obj) {
       const kinds = branches.map(stmtsTerminalKind);
       if (kinds.every((k) => k === "return")) return "return";
       if (kinds.every((k) => k === "error")) return "error";
-      return "none";
+      return kinds.every((k) => k !== "none") ? "exit" : "none";
     }
     default:
       return "none";
@@ -4581,9 +4593,10 @@ function splitLoopBody(stmts) {
   let conditionalPrefix;
   for (const obj of stmts ?? []) {
     const [kind, stmt] = statementKind(obj);
-    if (kind === "PLpgSQL_stmt_exit" && stmt.cond && conditionalPrefix === void 0) conditionalPrefix = [...full];
+    const isExit = kind === "PLpgSQL_stmt_exit" && stmt.is_exit === true;
+    if (isExit && stmt.cond && conditionalPrefix === void 0) conditionalPrefix = [...full];
     full.push(obj);
-    if (kind === "PLpgSQL_stmt_exit" && !stmt.cond) break;
+    if (isExit && !stmt.cond) break;
   }
   return { full, conditionalPrefix };
 }
@@ -4612,7 +4625,7 @@ function processStmt(obj, inputEnv, ctx) {
       const value = evalPlExpr(stmt.expr, inputEnv);
       const env = copyEnv(inputEnv);
       const written = /* @__PURE__ */ new Set();
-      if (target) {
+      if (target && !isShadowedLocalTarget(ctx.def, target, typeof stmt.varno === "number" ? stmt.varno : 0)) {
         for (const n of setVariable(env, ctx.def, target, value)) written.add(n);
       }
       return { env, written };
@@ -4700,8 +4713,8 @@ function processStmt(obj, inputEnv, ctx) {
       let merged = mergeBranches(inputEnv, entryPaths);
       let written = /* @__PURE__ */ new Set([...first.written, ...firstExit ? firstExit.written : []]);
       if (first.written.size > 0) {
-        const second = processList(body, copyEnv(merged), ctx);
-        const secondExit = parts.conditionalPrefix ? processList(parts.conditionalPrefix, copyEnv(merged), ctx) : void 0;
+        const second = processList(body, copyEnv(first.env), ctx);
+        const secondExit = parts.conditionalPrefix ? processList(parts.conditionalPrefix, copyEnv(first.env), ctx) : void 0;
         merged = mergeBranches(inputEnv, [
           first,
           second,
@@ -4756,6 +4769,7 @@ function buildEnv(def) {
     const v = initialParamValue(p);
     env.set(p.name, { ...v, typeName: p.typeName });
     env.set(`$${p.position}`, { ...cloneValue(v), typeName: p.typeName });
+    env.set(`${def.q.name.toLowerCase()}.${p.name}`, { ...cloneValue(v), typeName: p.typeName });
   }
   for (const d of def.datums) {
     if (!d.refname || !d.defaultVal || def.params.some((p) => p.name === d.refname || `$${p.position}` === d.refname)) continue;

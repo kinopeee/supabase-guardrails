@@ -701,6 +701,133 @@ $$;
     expect(findings.map((f) => f.severity)).toEqual(["high"]);
   });
 
+  it("does not treat CONTINUE as leaving the loop", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_continue.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text := 'select ' || p_input;
+begin
+  loop
+    continue when p_input = 'skip';
+    v_sql := 'select fixed';
+    exit;
+  end loop;
+  execute v_sql;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("does not feed taken EXIT paths into the next loop iteration", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_exit_iterations.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text := 'select fixed';
+begin
+  loop
+    execute v_sql;
+    v_sql := 'select ' || p_input;
+    exit when p_input = 'x';
+    v_sql := 'select fixed';
+  end loop;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("treats mixed return and error branches as not falling through", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_mixed_exit.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sql text := 'select ' || p_input;
+begin
+  if p_input = 'x' then
+    return;
+  else
+    raise exception 'stop';
+  end if;
+  execute v_sql;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("tracks a parameter reset outside a shadowing local scope", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_outer_reset.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  declare p_input text := 'select fixed';
+  begin
+    null;
+  end;
+  p_input := 'select fixed';
+  execute p_input;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
+  it("resolves parameters qualified by the function name", () => {
+    const findings = analyze([
+      {
+        path: "supabase/migrations/20240101000000_qualified_param.sql",
+        content: `create or replace function public.find_notes(p_input text)
+returns setof json
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  p_input := 'select fixed';
+  execute find_notes.p_input;
+end;
+$$;
+`,
+      },
+    ]);
+    expect(findings).toEqual([]);
+  });
+
   it("matches an executor helper and caller across migration files", () => {
     const findings = analyze([
       {
