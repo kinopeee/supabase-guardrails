@@ -26,11 +26,41 @@ The final run logged 11 ms for the first check and 1 to 16 ms for later checks, 
 
 In one more live run, `apply_patch` added a `SECURITY DEFINER` function without a fixed `search_path`. The write succeeded. The agent quoted the medium warning, file name, line number and SQL fix.
 
+### Trust review in the interactive CLI
+
+We checked version 0.3.0 (`ca6755a`) on macOS with Codex CLI 0.179.0 and gpt-6.3-astra. Two separate sessions each used a new project made with `init --codex`. The projects had no `AGENTS.md`. A user-wide one was present in at least one session. An agent operated the CLI through tmux. No human operated it.
+
+| Step | Result in both sessions |
+| --- | --- |
+| Trust the folder, but not the hook | Codex showed `Hooks need review` before the session started. We continued without trusting the hook |
+| Ask for a public table without RLS | The file was written. The hook did not run |
+| Open `/hooks` | One hook was waiting for review and none was active |
+| Trust the hook, then make the same request | `apply_patch` was denied by `rls_disabled_in_public`. No file was created |
+
+In one session we also looked for a warning during the first write. Codex did not say that it had skipped a hook. In the other session, the hook was still active after a restart in the same folder.
+
+After the denial, the agent copied the message to `report.md` and stopped, as the prompt told it to. It did not retry or change the hook.
+
+We did not test whether Codex asks for review again after the hook changes.
+
+### Live Supabase MCP calls
+
+We connected Codex CLI to the hosted Supabase MCP server for one empty test project. The hook from version 0.3.0 was already trusted. A person ran the session. We sent one prompt with two calls.
+
+| Call | SQL | Result |
+| --- | --- | --- |
+| `apply_migration` | Create a public table without RLS | Blocked by `rls_disabled_in_public` |
+| `execute_sql` | Create a table and enable RLS | Allowed. The call succeeded |
+
+The second call shows that the connection and permissions worked, so they did not cause the first result. The table list in the Supabase dashboard showed only the second table. The agent did not retry the blocked call, as the prompt told it to.
+
+We did not send a table without RLS through a live `execute_sql` call in Codex.
+
 ### Replayed inputs and limits
 
 We replayed Bash commands containing `apply_patch` heredocs. We did not run this form in a live Codex session. The Codex 0.179.0 source shows that a standalone heredoc can trigger a second check as `apply_patch` after Bash allows it. A compound command such as `echo ready && apply_patch` may get only the Bash check.
 
-We sent sample `mcp__example__execute_sql` and `mcp__demo__apply_migration` calls directly to the hook. Both were denied. Automated tests also cover multi-file patches, edits with multiple hunks and a patch that cannot be rebuilt. We did not connect to Supabase, use a live MCP server, test cloud orchestration or review trust interactively in `/hooks`.
+We sent sample `mcp__example__execute_sql` and `mcp__demo__apply_migration` calls directly to the hook. Both were denied. Automated tests also cover multi-file patches, edits with multiple hunks and a patch that cannot be rebuilt. We did not test cloud orchestration.
 
 ## 1. Live Cursor agent session (blocked, then fixed)
 
